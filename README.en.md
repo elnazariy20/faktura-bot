@@ -48,6 +48,7 @@ On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly
 - Documents are sent to the model provider (Google, Groq, Z.ai or Anthropic). On the free Gemini tier Google uses submitted data to improve its models. Agree this with the client before using real ones.
 - Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
 - Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
+- Free models get overloaded. Gemini can stay silent for minutes at peak times, so after 30 seconds Groq reads the document instead. Z.ai is the last resort: slower and more error-prone, especially on photos. The arithmetic checks catch wrong sums; compare names and numbers with the document.
 - Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Sideways and upside-down photos are turned upright before reading; if the bot cannot tell which way is up, it asks for a straight photo (blurry or handwritten ones may be refused). For scanned PDFs this applies to the Gemini, Groq and Z.ai readers.
 - The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service); it also needs the packages `tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng`, which are used to find which way is up. Without them sideways photos are refused and upside-down ones go unnoticed.
 

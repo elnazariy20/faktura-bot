@@ -220,6 +220,66 @@ async def test_fenced_json_and_provider_fields(api):
     assert zai["thinking"] == {"type": "disabled"} and "response_format" not in zai
 
 
+async def test_glm_gets_an_example_instead_of_schema(api):
+    """GLM иногда возвращала саму JSON Schema вместо данных."""
+    reader, got = await api(ok(), steps=([("zai", "z1")], []))
+    await reader.extract(PDF, "")
+    system = got[0][1]["messages"][0]["content"]
+    example = json.loads(system[system.index('{"is_invoice"') :])
+    RawDoc.model_validate(example)
+    assert "$defs" not in system
+
+
+async def test_glm_photo_gets_the_example_on_second_try(api):
+    reader, got = await api(ok('{"$defs": {}}'), ok(), steps=([], [("zai", "z1")]))
+    assert (await reader.extract(PHOTO, "image/jpeg")).number == "7"
+    first, second = (body["messages"][0]["content"] for _, body in got)
+    assert "$defs" in first and "$defs" not in second
+
+
+async def test_zai_overload_is_not_a_limit(api):
+    busy = 429, {"error": {"code": "1305", "message": "The service may be temporarily overloaded"}}
+    reader, _ = await api(*[busy] * 51, steps=([("zai", "z1")], []))
+    with pytest.raises(ServiceDown) as error:
+        await reader.extract(PDF, "")
+    assert not isinstance(error.value, LimitReached)
+
+
+GEMINIS = [("gemini", "g1"), ("gemini", "g2"), ("gemini", "g3"), ("groq", "q1")]
+
+
+async def test_hanging_provider_gives_way_to_the_next_one(api, monkeypatch):
+    """Бесплатный Gemini может молчать минутами: на все его модели один общий запас времени."""
+    clock, limits = [0.0], []
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    reader, _ = await api(steps=(GEMINIS, []))
+
+    async def post(step, body, timeout):
+        limits.append((step.model, timeout))
+        if step.provider == "gemini":
+            clock[0] += timeout
+            raise chat.asyncio.TimeoutError
+        return (*ok(), 0.0)
+
+    monkeypatch.setattr(reader, "_post", post)
+    assert (await reader.extract(PDF, "")).number == "7"
+    assert limits == [("g1", 20), ("g2", 10), ("q1", 120)]
+
+
+async def test_last_provider_is_not_hurried(api, monkeypatch):
+    limits = []
+    reader, _ = await api((401, {}), ok(), steps=([("groq", "q1"), ("gemini", "g1")], []))
+    real = reader._post
+
+    async def post(step, body, timeout):
+        limits.append(timeout)
+        return await real(step, body, timeout)
+
+    monkeypatch.setattr(reader, "_post", post)
+    await reader.extract(PDF, "")
+    assert limits == [120, 120]
+
+
 def test_stamp_does_not_mix_with_rows():
     text = build_content((SAMPLES_DIR / "files/10_multipage_rf.pdf").read_bytes(), "")
     numbers = [line.split(" | ")[0] for line in text.splitlines() if line.count(" | ") == 7]
@@ -345,6 +405,36 @@ def test_roubles_on_the_page_fill_the_currency():
     assert bind_printed(raw_doc(currency=None), "Цена, руб. коп.").currency == "RUB"
     assert bind_printed(raw_doc(currency=None), "Белорусский рубль").currency is None
     assert bind_printed(raw_doc(currency="KGS"), "рублей").currency == "KGS"
+
+
+def test_torg_number_comes_from_the_page():
+    row = "ТОВАРНАЯ НАКЛАДНАЯ | 2 | 01.09.2025 | _ | дата"
+    assert bind_printed(raw_doc(number="25"), row).number == "2"
+    assert bind_printed(raw_doc(), "ТОВАРНАЯ НАКЛАДНАЯ | _ | дата").number == "7"
+
+
+def test_date_absent_from_the_page_is_dropped():
+    blank = "Счет-фактура N 22 от | 26.12.2011"
+    assert bind_printed(raw_doc(date="2026-12-04"), blank).date is None
+    for page in ("от 04.12.2026", "4 декабря 2 026 г.", "от 04.12.26 г."):
+        assert bind_printed(raw_doc(date="2026-12-04"), page).date == "2026-12-04"
+    assert bind_printed(raw_doc(date=None), "2026").date is None
+
+
+TRACED = """[1] 1 | [1а] Станок | [2а] шт | [5] 100,00 | [9] 122,00 | [12] 111 | [13] 50
+[12] 111 | [12а] шт | [13] 100
+[1] 2 | [1а] Пила | [2а] шт | [5] 10,00 | [9] 12,20
+[2а] Всего к оплате (9) | [5] 110,00 | [9] 134,20"""
+
+
+def test_wrapped_rows_do_not_become_items():
+    base = raw_doc().lines[0].model_dump()
+    rows = [("Станок", "122.00"), ("Станок", "61.00"), (None, None), ("Пила", "12.20")]
+    lines = [{**base, "name": name, "total": total} for name, total in rows]
+    fixed = bind_printed(raw_doc(lines=lines, total_gross="134.20"), TRACED)
+    assert [(line.name, line.total) for line in fixed.lines] == [rows[0], rows[3]]
+    # Итог не сходится: возможно, номера строк прочитались не все. Ничего не убираем.
+    assert len(bind_printed(raw_doc(lines=lines, total_gross="195.20"), TRACED).lines) == 4
 
 
 PDFS = sorted((SAMPLES_DIR / "files").glob("*.pdf"))
