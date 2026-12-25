@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from html import escape
 from itertools import islice
@@ -11,6 +12,18 @@ from faktura.validate import net_rows, row_totals, unchecked
 
 MAX_CARD_LINES = 12
 MAX_CARD_ISSUES = 8
+
+# Полная форма занимает всю строку карточки, и само название обрезается. В базе и Excel она полная
+_SHORT_FORMS = (
+    (r"общество с ограниченной ответственностью", "ООО"),
+    (r"товарищество с ограниченной ответственностью", "ТОО"),
+    (r"публичное акционерное общество", "ПАО"),
+    (r"непубличное акционерное общество", "НАО"),
+    (r"закрытое акционерное общество", "ЗАО"),
+    (r"открытое акционерное общество", "ОАО"),
+    (r"акционерное общество", "АО"),
+    (r"индивидуальный предприниматель", "ИП"),
+)
 
 START = (
     "Здравствуйте! Пришлите счёт-фактуру, накладную или УПД: PDF или фото.\n\n"
@@ -69,6 +82,16 @@ def _text(value: str | None, limit: int = 60) -> str:
     return escape(value if len(value) <= limit else value[: limit - 1] + "…", quote=False)
 
 
+def _company(name: str | None) -> str:
+    """Название с короткой формой: «ООО «Торговый дом …»» вместо обрезанного длинного."""
+    for full, short in _SHORT_FORMS:
+        name = re.sub(rf"\b{full}\b", short, name or "", flags=re.IGNORECASE)
+    parts = [part.strip() for part in (name or "").split(",")]
+    if len(parts) == 2 and parts[0] == parts[1]:  # «Общество … «А», ООО «А»»
+        name = parts[0]
+    return _text(name)
+
+
 def _amount(line: Line, net: bool, total: Decimal | None) -> str:
     rate = f" {_number(line.vat_rate)}%" if line.vat_rate else ""
     if net:
@@ -87,8 +110,8 @@ def card(
     day = f"{inv.date:%d.%m.%Y}" if inv.date else "дата не указана"
     rows = [
         f"<b>Документ № {_text(inv.number)}</b> от {day}" + (" · <b>ДЕМО</b>" if demo else ""),
-        f"Продавец: {_text(inv.seller.name)}, ИНН {_text(inv.seller.inn, 20)}",
-        f"Покупатель: {_text(inv.buyer.name)}, ИНН {_text(inv.buyer.inn, 20)}",
+        f"Продавец: {_company(inv.seller.name)}, ИНН {_text(inv.seller.inn, 20)}",
+        f"Покупатель: {_company(inv.buyer.name)}, ИНН {_text(inv.buyer.inn, 20)}",
         "",
     ]
     lines = zip(inv.lines, net_rows(inv), row_totals(inv), strict=True)

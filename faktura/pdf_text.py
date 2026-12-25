@@ -28,8 +28,8 @@ MAX_SEGMENTS = 20_000  # больше — это чертёж или узор, �
 MAX_BORDERS = 60  # вертикальных линий в одной строке
 _NUMBER = re.compile(r"[-−\d\s.,%]*\d[-−\d\s.,%]*")
 _LEGAL_FORM = re.compile(
-    r"общество с (ограниченной|дополнительной) ответственностью"
-    r"|((непубличное|публичное|закрытое|открытое) )?акционерное общество|[пнзо]?ао|ооо",
+    r"(общество|товарищество) с (ограниченной|дополнительной) ответственностью"
+    r"|((непубличное|публичное|закрытое|открытое) )?акционерное общество|[пнзо]?ао|ооо|осоо|тоо",
     re.IGNORECASE,
 )
 _TORG_LABEL = re.compile(r"(Грузополучатель|Поставщик|Плательщик):?")
@@ -170,20 +170,49 @@ def _pieces(row: list[_Char]) -> list[list[_Char]]:
     return pieces
 
 
+def _is_under(upper: list[_Char], lower: list[_Char]) -> bool:
+    """Нижний кусок стоит сразу под верхним, в той же колонке."""
+    close = upper[0].bottom - lower[0].top < upper[0].top - upper[0].bottom
+    return close and lower[0].left < upper[-1].right and upper[0].left < lower[-1].right
+
+
+def _join_split_forms(rows: list[list[_Char]]) -> None:
+    """«Общество с ограниченной» и «ответственностью» строкой ниже собираются в одной строке."""
+    for upper, lower in pairwise(rows):
+        joins = []
+        for piece in _pieces(upper):
+            text = _join(piece, " ")
+            rest = next(
+                (
+                    p
+                    for p in _pieces(lower)
+                    if _is_under(piece, p) and _LEGAL_FORM.fullmatch(f"{text} {_join(p, ' ')}")
+                ),
+                None,
+            )
+            joins.append((text, rest))
+        if all(rest for _, rest in joins):  # рядом с подписью «Продавец:» не трогаем
+            for text, rest in joins:
+                if rest:
+                    first = lower.index(rest[0])
+                    lower[first] = rest[0]._replace(text=f"{text} {rest[0].text}")
+            upper.clear()
+
+
 def _join_legal_forms(rows: list[list[_Char]]) -> list[list[_Char]]:
     """Форма компании, напечатанная отдельной строкой над названием, уходит к названию.
 
     Иначе «Общество с ограниченной ответственностью» остаётся без подписи и теряется.
     """
+    _join_split_forms(rows)
+    rows = [row for row in rows if row]
     for upper, lower in pairwise(rows):
         forms = [(form, _join(form, " ")) for form in _pieces(upper)]
         if not all(_LEGAL_FORM.fullmatch(text) for _, text in forms):
             continue  # рядом есть подпись «Продавец:», форму от неё отрывать нельзя
         for form, text in forms:
             for name in _pieces(lower):
-                close = form[0].bottom - name[0].top < form[0].top - form[0].bottom
-                under = name[0].left < form[-1].right and form[0].left < name[-1].right
-                if close and under and name[0].text in _QUOTES:
+                if _is_under(form, name) and name[0].text in _QUOTES:
                     lower[lower.index(name[0])] = name[0]._replace(text=f"{text} {name[0].text}")
                     upper[:] = [char for char in upper if char not in form]
                     break
