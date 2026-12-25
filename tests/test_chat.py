@@ -416,8 +416,39 @@ async def test_own_model_request(api, data, status):
     reader, got = await api((status, {}), ok(), steps=(LOCAL, LOCAL))
     assert (await reader.extract(data, "")).number == "7"
     first, second = (body for _, body in got)
-    assert first["response_format"]["type"] == "json_schema"
+    assert first["response_format"] == {"type": "json_object"}
+    assert "$defs" in first["messages"][0]["content"]
     assert "response_format" not in second and "reasoning_effort" not in second
+
+
+def without_numbers(**changes):
+    line = {"name": "Стол", "unit": "шт", "vat_rate": "12"}
+    line |= dict.fromkeys(("qty", "price", "vat", "total"), "")
+    totals = dict.fromkeys(("total_net", "total_vat", "total_gross"), "")
+    return ok(json.dumps(RAW | {"lines": [line]} | totals | changes))
+
+
+async def test_answer_without_any_number_is_asked_again(api):
+    """qwen3.5:9b со строгой схемой оставляла пустыми все количества и суммы."""
+    reader, got = await api(without_numbers(), ok(), steps=(LOCAL, LOCAL))
+    assert str((await reader.extract(PDF, "")).total_gross) == "5.50" and len(got) == 2
+
+
+async def test_document_without_numbers_is_not_shown_as_read(api):
+    reader, _ = await api(without_numbers(), without_numbers(), steps=(LOCAL, LOCAL))
+    with pytest.raises(Unreadable, match="суммы"):
+        await reader.extract(PDF, "")
+
+
+async def test_one_number_is_enough(api):
+    reader, got = await api(without_numbers(total_gross="5.50"), steps=(LOCAL, LOCAL))
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 1
+
+
+async def test_next_model_reads_what_the_first_left_empty(api):
+    queue = [("groq", "g1"), ("zai", "z1")]
+    reader, got = await api(without_numbers(), without_numbers(), ok(), steps=(queue, queue))
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 3
 
 
 async def test_own_model_failure_never_goes_outside(api, monkeypatch):

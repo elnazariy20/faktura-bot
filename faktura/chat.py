@@ -30,6 +30,7 @@ from faktura.pdf_text import page_lines
 
 log = logging.getLogger(__name__)
 
+NO_NUMBERS = "Не удалось прочитать суммы. Пришлите более чёткое фото или PDF от поставщика."
 URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -267,15 +268,13 @@ def _body(step: Step, content: str | list[dict[str, Any]], attempt: int = 1) -> 
     body: dict[str, Any] = {"model": step.model}
     if step.provider == "local":
         body |= {"max_tokens": 16000, "temperature": 0}
-        system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
-        if attempt == 1:  # старые версии серверов этих полей не знают: второй раз без них
-            body |= {
-                "reasoning_effort": "none",
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "invoice", "strict": True, "schema": schema},
-                },
-            }
+        # Замер qwen3.5:9b в Ollama, верно полей из 400: схема текстом и json_object — 395,
+        # образец и json_object — 391, образец и строгая схема — 133 (все суммы пустые).
+        if attempt == 1:
+            system += _JSON_NOTE + json.dumps(schema, ensure_ascii=False)
+            body |= {"reasoning_effort": "none", "response_format": {"type": "json_object"}}
+        else:  # старые версии серверов этих полей не знают: второй раз без них
+            system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
     elif step.provider == "groq" and not photo:
         body |= {
             "max_completion_tokens": 16000,
@@ -320,6 +319,10 @@ def _json_text(text: str) -> str:
     return text[start : end + 1]
 
 
+class _NoNumbers(ValueError):
+    """Строки прочитаны, а количества и суммы все пустые: модель не справилась."""
+
+
 def _parse(text: str) -> RawDoc:
     """Ответ модели. ValueError с причиной, если это не данные документа.
 
@@ -348,7 +351,7 @@ def _parse(text: str) -> RawDoc:
     lines = data.get("lines") or []
     if not isinstance(lines, list):
         raise ValueError("неверный тип")
-    return RawDoc.model_validate(
+    raw = RawDoc.model_validate(
         {
             **pick(data, RawDoc.model_fields.keys() - {"is_invoice", "seller", "buyer", "lines"}),
             "is_invoice": data["is_invoice"],
@@ -357,6 +360,12 @@ def _parse(text: str) -> RawDoc:
             "lines": [pick(row, _LINE) for row in lines if row is not None],
         }
     )
+    numbers = [raw.total_net, raw.total_vat, raw.total_gross]
+    for line in raw.lines:
+        numbers += [line.qty, line.price, line.vat, line.total]
+    if raw.is_invoice and raw.lines and all(parse_decimal(value) is None for value in numbers):
+        raise _NoNumbers("нет ни одного числа")
+    return raw
 
 
 class _Broken(Exception):
@@ -475,14 +484,20 @@ class ChatReader:
         self, step: Step, content: str | list[dict[str, Any]], timeout: float, deadline: float
     ) -> RawDoc | None:
         """None = не получилось: модель на паузе или дважды ответила не по схеме."""
+        empty = False
         for attempt in (1, 2):
             timeout = min(timeout, deadline - time.monotonic())
             if timeout < MIN_TIME:
                 break
-            raw = await self._ask(step, _body(step, content, attempt), timeout)
-            if raw is not None or self._left(step) > 0:
-                return raw
+            try:
+                raw = await self._ask(step, _body(step, content, attempt), timeout)
+                if raw is not None or self._left(step) > 0:
+                    return raw
+            except _NoNumbers:
+                empty = True
             log.warning("%s: ответ не принят, попытка %d", step.model, attempt)
+        if empty:
+            raise Unreadable(NO_NUMBERS)
         return None
 
     async def _post(
@@ -554,6 +569,8 @@ class ChatReader:
             raise Unreadable("В документе слишком много строк. Разделите его на части.")
         try:
             return _parse(text or "")
+        except _NoNumbers:
+            raise
         except ValueError as exc:  # причина без текста ответа: в нём данные документа
             log.warning("%s: %s, символов %d", step.model, exc, len(text or ""))
             return None
