@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
-from faktura.models import ServiceDown, Unreadable
+from faktura.models import NotInvoice, ServiceDown, Unreadable
 
 log = logging.getLogger(__name__)
 
@@ -183,8 +183,8 @@ def _blank(ink: Image.Image) -> bool:
     return ImageStat.Stat(ink).mean[0] / 255 < _BLANK
 
 
-def _straighten(image: Image.Image) -> Image.Image | None:
-    """Страница ровно. None — на ней нет слов: пустой оборот, печать, подпись."""
+def _straighten(image: Image.Image, alone: bool) -> Image.Image | None:
+    """Страница ровно. None — на ней нет слов: пустой оборот, печать, подпись, просто картинка."""
     ink = _ink(image, _SIDE)
     if _blank(ink):
         return None
@@ -201,7 +201,8 @@ def _straighten(image: Image.Image) -> Image.Image | None:
             raise ServiceDown from exc
         raise Unreadable(TURNED) from exc
     if angle is None:
-        if words or side > _SIDEWAYS:
+        # Боковая страница среди других может быть нечётким документом, молча её не пропускаем.
+        if words or (side > _SIDEWAYS and not alone):
             raise Unreadable(TURNED)
         return None
     if angle:
@@ -212,9 +213,10 @@ def _straighten(image: Image.Image) -> Image.Image | None:
 def upright(pages: list[Image.Image]) -> list[Image.Image]:
     """Ставит страницы документа ровно. Если верх не найден, просит прислать другое фото.
 
+    Слов нет нигде — это не документ (NotInvoice).
     Страница без слов остаётся как есть, если на других страницах текст прочитан.
     """
-    straight = [_straighten(page) for page in pages]
+    straight = [_straighten(page, len(pages) == 1) for page in pages]
     if not any(straight) and not all(_blank(_ink(page, _SIDE)) for page in pages):
-        raise Unreadable(TURNED)
+        raise NotInvoice
     return [new or old for new, old in zip(straight, pages, strict=True)]

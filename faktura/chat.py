@@ -1,7 +1,8 @@
-"""Чтение через Gemini, Groq и Z.ai: у всех один формат запроса (OpenAI chat completions).
+"""Чтение через Gemini, Groq, Z.ai или свою модель: формат запроса один (OpenAI chat completions).
 
 Модели стоят в очереди. Лимит первой исчерпан или она не отвечает — документ читает следующая.
 Очередей две: PDF с текстом читает любая модель, фото и сканы — только модели со зрением.
+Если задана своя модель (LOCAL_BASE_URL), в обеих очередях только она.
 """
 
 from __future__ import annotations
@@ -13,14 +14,13 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
 
 import aiohttp
 import pypdfium2 as pdfium
-from pydantic import ValidationError
 
 from faktura.config import Settings
 from faktura.extract import MIN_TEXT, PDF_LOCK, SYSTEM_PROMPT, RawDoc, prepare, to_invoice
@@ -37,11 +37,16 @@ URLS = {
 }
 MAX_SCAN_PAGES = 3  # больше картинок в одном запросе Groq не принимает
 MAX_WAIT = 75  # всего на документ: минутный лимит можно переждать, суточный — нет
-MAX_TIME = 240  # после этого новую модель уже не спрашиваем: человек ждёт
+MAX_TIME = 240  # на весь PDF с текстом, на фото — photo_time: человек ждёт
+MIN_TIME = 3  # за меньшее время модель не ответит, спрашивать незачем
 REQUEST_TIME = 120  # один запрос
 # Бесплатный Gemini в час пик молчит минутами. Пока за ним в очереди есть другой сервис,
-# одна модель получает 20 с, а все модели Gemini вместе — 30 с на документ.
+# одна модель получает 20 с, а все модели Gemini вместе — 30 с. На фото 40 с: удачные ответы
+# приходят за 10–20 с, и двум моделям должно хватить. Оставшиеся 20 с — Groq (2 с) и Z.ai.
 HURRY = {"gemini": (20, 30)}
+HURRY_PHOTO = {"gemini": (20, 40)}
+RESERVE = 10  # столько Gemini всегда оставляет следующим
+FAIR_TIME = 15  # не ответила за меньшее время — это ещё не поломка
 DAILY_PAUSE = 900  # модель без суточного лимита не трогаем, потом проверяем снова
 BROKEN_PAUSE = 300  # нет связи, неверный ключ, модель убрали
 ZAI_BUSY = "1305"  # модель перегружена у всех, а не наш лимит
@@ -71,6 +76,15 @@ _EXAMPLE_NOTE = (
     "the printed value, or with null if it is not printed or left blank:\n"
 )
 _PARTY = {"name": "company name", "inn": "digits of ИНН"}
+_LINE = {
+    "name": "item name",
+    "unit": "unit",
+    "qty": "quantity",
+    "price": "price",
+    "vat_rate": "VAT rate",
+    "vat": "VAT amount",
+    "total": "row amount with VAT",
+}
 _EXAMPLE = {
     "is_invoice": True,
     "number": "document number",
@@ -78,17 +92,7 @@ _EXAMPLE = {
     "seller": _PARTY,
     "buyer": _PARTY,
     "currency": "ISO code",
-    "lines": [
-        {
-            "name": "item name",
-            "unit": "unit",
-            "qty": "quantity",
-            "price": "price",
-            "vat_rate": "VAT rate",
-            "vat": "VAT amount",
-            "total": "row amount with VAT",
-        }
-    ],
+    "lines": [_LINE],
     "total_net": "total without VAT",
     "total_vat": "total VAT",
     "total_gross": "total with VAT",
@@ -243,7 +247,7 @@ def bind_printed(raw: RawDoc, text: str) -> RawDoc:
 class Step:
     """Одна модель в очереди."""
 
-    provider: str  # ключ URLS, от него зависят поля запроса
+    provider: str  # ключ URLS или "local", от него зависят поля запроса
     model: str
     api_key: str = field(repr=False)
     url: str = ""
@@ -261,7 +265,18 @@ def _body(step: Step, content: str | list[dict[str, Any]], attempt: int = 1) -> 
     schema = RawDoc.model_json_schema()
     system = SYSTEM_PROMPT + ("" if photo else _TEXT_NOTE)
     body: dict[str, Any] = {"model": step.model}
-    if step.provider == "groq" and not photo:
+    if step.provider == "local":
+        body |= {"max_tokens": 16000, "temperature": 0}
+        system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
+        if attempt == 1:  # старые версии серверов этих полей не знают: второй раз без них
+            body |= {
+                "reasoning_effort": "none",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "invoice", "strict": True, "schema": schema},
+                },
+            }
+    elif step.provider == "groq" and not photo:
         body |= {
             "max_completion_tokens": 16000,
             "temperature": 0,
@@ -305,54 +320,125 @@ def _json_text(text: str) -> str:
     return text[start : end + 1]
 
 
+def _parse(text: str) -> RawDoc:
+    """Ответ модели. ValueError с причиной, если это не данные документа.
+
+    GLM пишет "seller": null вместо пустых полей, а числа иногда без кавычек. Это не ошибка.
+    """
+    try:
+        data = json.loads(_json_text(text), parse_float=str, parse_int=str)
+    except (ValueError, RecursionError):
+        raise ValueError("не JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("is_invoice"), bool):
+        raise ValueError("нет is_invoice")
+    if data["is_invoice"] and "lines" not in data:
+        raise ValueError("нет lines")
+    if data.get("number") == _EXAMPLE["number"]:
+        raise ValueError("повторён образец")
+
+    def pick(source: object, keys: Iterable[str]) -> dict[str, Any]:
+        found = {} if source is None else source
+        if not isinstance(found, dict):
+            raise ValueError("неверный тип")
+        values = {key: found.get(key) for key in keys}
+        if not all(value is None or isinstance(value, str) for value in values.values()):
+            raise ValueError("неверный тип")
+        return values
+
+    lines = data.get("lines") or []
+    if not isinstance(lines, list):
+        raise ValueError("неверный тип")
+    return RawDoc.model_validate(
+        {
+            **pick(data, RawDoc.model_fields.keys() - {"is_invoice", "seller", "buyer", "lines"}),
+            "is_invoice": data["is_invoice"],
+            "seller": pick(data.get("seller"), _PARTY),
+            "buyer": pick(data.get("buyer"), _PARTY),
+            "lines": [pick(row, _LINE) for row in lines if row is not None],
+        }
+    )
+
+
+class _Broken(Exception):
+    """Своя модель не отвечает. Ждать нечего: другой нет, а пауза задержала бы следующих."""
+
+
 class ChatReader:
     def __init__(
         self,
         text_steps: Sequence[Step],
         photo_steps: Sequence[Step],
         on_usage: Callable[[int, int], None] | None = None,
+        photo_time: float = 60,
     ) -> None:
+        self.photo_time = photo_time
         self.text_steps = tuple(text_steps)
         self.photo_steps = tuple(photo_steps)
         self.on_usage = on_usage
         self._pauses: dict[Step, _Pause] = {}  # общая память: следующий документ не ждёт зря
 
     async def extract(self, data: bytes, mime: str) -> Invoice:
-        content = await asyncio.to_thread(build_content, data, mime)
+        started = time.monotonic()
+        try:  # поворот фото тоже занимает время и входит в общий срок
+            work = asyncio.to_thread(build_content, data, mime)
+            content = await asyncio.wait_for(work, self.photo_time)
+        except asyncio.TimeoutError as exc:
+            raise ServiceDown(DOWN) from exc
         photo = isinstance(content, list)
-        raw = await self._read(content, self.photo_steps if photo else self.text_steps, photo)
+        steps = self.photo_steps if photo else self.text_steps
+        deadline = started + (self.photo_time if photo else MAX_TIME)
+        raw = await self._read(content, steps, photo, deadline)
         invoice = to_invoice(bind_printed(raw, content) if isinstance(content, str) else raw)
         invoice.from_image = photo
         return invoice
 
     async def _read(
-        self, content: str | list[dict[str, Any]], steps: tuple[Step, ...], photo: bool
+        self,
+        content: str | list[dict[str, Any]],
+        steps: tuple[Step, ...],
+        photo: bool,
+        deadline: float,
     ) -> RawDoc:
-        started, waited = time.monotonic(), 0.0
+        waited = 0.0
+        hurry = HURRY_PHOTO if photo else HURRY
         spent: dict[str, float] = {}  # сколько секунд занял каждый сервис
         failed: set[Step] = set()  # этот документ модель не осилила, спрашивать её снова незачем
         unreadable: Unreadable | None = None
         while True:
+            deferred: set[Step] = set()  # свою долю времени использовали, уступают другим
             for step in steps:
                 if step in failed or self._left(step) > 0:
                     continue
-                if time.monotonic() - started > MAX_TIME:
+                if deadline - time.monotonic() < MIN_TIME:
                     break
-                others = any(
-                    s.provider != step.provider and s not in failed and self._left(s) <= 0
-                    for s in steps[steps.index(step) + 1 :]
-                )
-                timeout = float(REQUEST_TIME)
-                if others and step.provider in HURRY:
-                    one, together = HURRY[step.provider]
-                    timeout = min(one, together - spent.get(step.provider, 0.0))
-                    if timeout < 5:
-                        continue
+                left = deadline - time.monotonic()
+                timeout = left if step.provider == "local" else float(REQUEST_TIME)
+                until = deadline
+                if step.provider in hurry:
+                    # Через сколько освободится кто-то из следующих сервисов
+                    free = min(
+                        (
+                            max(self._left(s), 0.0)
+                            for s in steps[steps.index(step) + 1 :]
+                            if s.provider != step.provider and s not in failed
+                        ),
+                        default=left,
+                    )
+                    if free < left - MIN_TIME:
+                        one, together = hurry[step.provider]
+                        quota = min(one, together - spent.get(step.provider, 0.0), left - RESERVE)
+                        timeout = max(quota, free)  # пока остальные заняты, время не пропадает
+                        if timeout < 5:
+                            deferred.add(step)
+                            continue
+                        until = time.monotonic() + timeout  # на обе попытки вместе
                 asked = time.monotonic()
                 try:
-                    raw = await self._ask_twice(step, content, timeout)
+                    raw = await self._ask_twice(step, content, timeout, until)
                 except Unreadable as exc:  # у следующей модели предел может быть больше
                     unreadable = unreadable or exc
+                    raw = None
+                except _Broken:
                     raw = None
                 spent[step.provider] = spent.get(step.provider, 0.0) + time.monotonic() - asked
                 if raw is not None:
@@ -362,8 +448,9 @@ class ChatReader:
                 if self._left(step) <= 0:
                     failed.add(step)
             waiting = [step for step in steps if step not in failed]
-            wait = min(map(self._left, waiting), default=MAX_WAIT + 1.0)
-            late = time.monotonic() - started + wait > MAX_TIME
+            busy = [self._left(step) for step in waiting if step not in deferred]
+            wait = max(0.0, min(busy, default=0.0 if deferred else MAX_WAIT + 1.0))
+            late = time.monotonic() + wait > deadline - MIN_TIME
             if late or waited + wait > MAX_WAIT:
                 break
             waited += wait
@@ -371,9 +458,10 @@ class ChatReader:
             for step in waiting:
                 if self._left(step) <= wait:
                     self._pauses.pop(step, None)
-        limits = [p for step in waiting if (p := self._pauses.get(step)) and p.limit]
-        if limits:
-            raise LimitReached(daily=all(p.daily for p in limits), photo=photo)
+        pauses = [self._pauses.get(step) for step in waiting]
+        if any(p and p.limit for p in pauses):
+            # «Завтра» — только если до завтра не ответит ни одна модель.
+            raise LimitReached(daily=all(p and p.daily for p in pauses), photo=photo)
         raise unreadable or ServiceDown(DOWN)
 
     def _left(self, step: Step) -> float:
@@ -384,10 +472,13 @@ class ChatReader:
         self._pauses[step] = _Pause(time.monotonic() + seconds, limit, daily)
 
     async def _ask_twice(
-        self, step: Step, content: str | list[dict[str, Any]], timeout: float
+        self, step: Step, content: str | list[dict[str, Any]], timeout: float, deadline: float
     ) -> RawDoc | None:
         """None = не получилось: модель на паузе или дважды ответила не по схеме."""
         for attempt in (1, 2):
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout < MIN_TIME:
+                break
             raw = await self._ask(step, _body(step, content, attempt), timeout)
             if raw is not None or self._left(step) > 0:
                 return raw
@@ -398,9 +489,10 @@ class ChatReader:
         self, step: Step, body: dict[str, Any], seconds: float
     ) -> tuple[int, dict[str, Any], float]:
         timeout = aiohttp.ClientTimeout(total=seconds)
-        headers = {"Authorization": f"Bearer {step.api_key}"}
+        headers = {"Authorization": f"Bearer {step.api_key}"} if step.api_key else {}
+        url = step.url or URLS[step.provider]
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.post(step.url or URLS[step.provider], json=body) as response:
+            async with session.post(url, json=body, allow_redirects=False) as response:
                 try:
                     payload = await response.json(content_type=None)
                 except ValueError:
@@ -419,7 +511,10 @@ class ChatReader:
             status, payload, wait = await self._post(step, body, timeout)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             log.error("%s: %s", step.model, type(exc).__name__)
-            self._pause(step, BROKEN_PAUSE)
+            if step.provider == "local":
+                raise _Broken from exc
+            hasty = isinstance(exc, asyncio.TimeoutError) and timeout < FAIR_TIME
+            self._pause(step, 1.5 if hasty else BROKEN_PAUSE)
             return None
         if status != 200:
             error = payload.get("error")
@@ -440,7 +535,11 @@ class ChatReader:
                 self._pause(step, seconds, limit=True, daily=daily)
             elif status >= 500:
                 self._pause(step, max(wait, 1.0) + 0.5)
-            elif status != 400:
+            elif status in (400, 422):
+                pass  # не понравился запрос: вторая попытка может отличаться
+            elif step.provider == "local":
+                raise _Broken
+            else:
                 self._pause(step, BROKEN_PAUSE)
             return None
         try:
@@ -454,13 +553,21 @@ class ChatReader:
         if finish == "length":
             raise Unreadable("В документе слишком много строк. Разделите его на части.")
         try:
-            return RawDoc.model_validate_json(_json_text(text or ""))
-        except ValidationError:
+            return _parse(text or "")
+        except ValueError as exc:  # причина без текста ответа: в нём данные документа
+            log.warning("%s: %s, символов %d", step.model, exc, len(text or ""))
             return None
 
 
 def make_steps(settings: Settings) -> tuple[list[Step], list[Step]]:
-    """Очереди для текста и для фото: Gemini, Groq, Z.ai. Без ключа сервис пропускается."""
+    """Очереди для текста и для фото: Gemini, Groq, Z.ai. Без ключа сервис пропускается.
+
+    Со своей моделью внешних сервисов в очереди нет, даже если их ключи остались в .env.
+    """
+    if settings.local_base_url:
+        url = settings.local_base_url.rstrip("/") + "/chat/completions"
+        own = Step("local", settings.local_model, settings.local_api_key.get_secret_value(), url)
+        return [own], [own]
     text: list[Step] = []
     photo: list[Step] = []
     if key := settings.gemini_api_key.get_secret_value():

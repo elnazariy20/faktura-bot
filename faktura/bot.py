@@ -9,6 +9,7 @@ import secrets
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ MAX_DRAFTS = 5000
 MAX_USER_DRAFTS = 50
 MAX_PARALLEL = 3
 LINES_PER_PAGE = 20
+STILL_AFTER = 20  # секунд, потом пишем, что работа идёт
 XLSX_NAME = "documents.xlsx"
 
 
@@ -128,6 +130,13 @@ async def _replace(status: Message, text: str, markup: InlineKeyboardMarkup | No
     """Меняет сообщение «Читаю…» на результат, а если не вышло, присылает результат новым."""
     if not await _quiet(status.edit_text(text, reply_markup=markup)):
         await status.answer(text, reply_markup=markup)
+
+
+async def _still_reading(status: Message, done: asyncio.Event) -> None:
+    try:
+        await asyncio.wait_for(done.wait(), STILL_AFTER)
+    except asyncio.TimeoutError:
+        await _quiet(status.edit_text(texts.STILL_READING))
 
 
 class FakturaBot:
@@ -230,6 +239,7 @@ class FakturaBot:
         self, message: Message, user_id: int, load: Callable[[], Awaitable[bytes]], mime: str
     ) -> None:
         self.waiting.pop(user_id, None)
+        day: date | None = None
         async with self.user_locks[user_id]:  # альбом из нескольких файлов идёт по очереди
             if not self.settings.demo:
                 personal = self.settings.user_limits
@@ -243,21 +253,26 @@ class FakturaBot:
                     return
                 day = self.store.add_usage(user_id)
             status = await message.answer(texts.READING)
+            done = asyncio.Event()
+            notice = asyncio.create_task(_still_reading(status, done))
             try:
-                async with self.slots:
-                    invoice = await self.reader.extract(await load(), mime)
+                try:
+                    async with self.slots:
+                        invoice = await self.reader.extract(await load(), mime)
+                finally:  # ждём, а не отменяем: начатая правка могла бы затереть результат
+                    done.set()
+                    await notice
             except NotInvoice:
                 await _replace(status, texts.NOT_INVOICE)
             except Unreadable as exc:
                 await _replace(status, str(exc))
-            except LimitReached as exc:
-                self.store.refund_usage(user_id, day)
-                if not exc.daily:
-                    await _replace(status, texts.SERVICE_DOWN)
-                else:
-                    await _replace(status, texts.PHOTO_LIMIT if exc.photo else texts.LIMIT_ALL)
-            except ServiceDown:
-                await _replace(status, texts.SERVICE_DOWN)
+            except ServiceDown as exc:  # пользователь не виноват, попытка возвращается
+                if day is not None:
+                    self.store.refund_usage(user_id, day)
+                text = texts.SERVICE_DOWN
+                if isinstance(exc, LimitReached) and exc.daily:
+                    text = texts.PHOTO_LIMIT if exc.photo else texts.LIMIT_ALL
+                await _replace(status, text)
             except Exception as exc:  # в журнал только тип ошибки: текст может содержать данные
                 log.error("document failed: %s", type(exc).__name__)
                 await _replace(status, texts.FAILED)
@@ -416,6 +431,8 @@ async def run() -> None:
         raise SystemExit("Не задан FB_BOT_TOKEN. Скопируйте .env.example в .env и впишите токен.")
     if not settings.demo and not await asyncio.to_thread(tesseract_ready):
         log.warning("Нет Tesseract с языками rus и eng: повёрнутые фото не исправляются")
+    if settings.local_base_url:
+        log.info("Своя модель %s: внешние сервисы отключены", settings.local_model)
     store = Store(settings.db_path)
     bot = Bot(token, default=DefaultBotProperties(parse_mode="HTML"))
     app = FakturaBot(make_reader(settings), store, settings)

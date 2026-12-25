@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import io
@@ -14,7 +15,7 @@ from PIL import Image
 from reportlab.pdfgen import canvas
 
 from faktura import extract
-from faktura.config import MAX_FILE_BYTES, Settings
+from faktura.config import MAX_FILE_BYTES, SAMPLES_DIR, Settings
 from faktura.models import Invoice, NotInvoice, ServiceDown, Unreadable
 
 
@@ -107,6 +108,18 @@ class Api:
 
     def body(self, n=0) -> dict:
         return json.loads(self.requests[n].content)
+
+
+async def test_claude_photo_has_a_time_limit(monkeypatch):
+    api = Api()
+    api.reader.photo_time = 0.2
+
+    async def slow(content):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(api.reader, "_ask", slow)
+    with pytest.raises(ServiceDown):
+        await api.reader.extract((SAMPLES_DIR / "files/08_photo_rf.jpg").read_bytes(), "")
 
 
 async def test_pdf_answer_and_request():

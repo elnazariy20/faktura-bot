@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -184,7 +185,7 @@ def _to_jpeg(data: bytes) -> bytes:
             [image] = upright([image.convert("RGB")])
             out = io.BytesIO()
             image.save(out, "JPEG", quality=90)
-    except Unreadable:
+    except (Unreadable, NotInvoice, ServiceDown):
         raise
     except Image.DecompressionBombError as exc:
         raise Unreadable(_HUGE_IMAGE) from exc
@@ -199,23 +200,33 @@ class ClaudeReader:
         client: AsyncAnthropic,
         model: str,
         on_usage: Callable[[int, int], None] | None = None,
+        photo_time: float = 60,
     ) -> None:
+        self.photo_time = photo_time
         self.client = client
         self.model = model
         self.on_usage = on_usage
 
     async def extract(self, data: bytes, mime: str) -> Invoice:
+        started = time.monotonic()
         content = await asyncio.to_thread(_content, data, mime)
+        picture = await asyncio.to_thread(_is_picture, data)
+        left = max(self.photo_time - (time.monotonic() - started), 0) if picture else None
+        try:
+            raw = await asyncio.wait_for(self._read(content), left)
+        except asyncio.TimeoutError as exc:
+            raise ServiceDown(_SERVICE_DOWN) from exc
+        invoice = to_invoice(raw)
+        invoice.from_image = picture
+        return invoice
+
+    async def _read(self, content: list[Any]) -> RawDoc:
         for attempt in (1, 2):
             raw = await self._ask(content)
             if raw is not None:
-                break
+                return raw
             log.warning("Ответ модели не соответствует схеме, попытка %d", attempt)
-        else:
-            raise ServiceDown(_SERVICE_DOWN)
-        invoice = to_invoice(raw)
-        invoice.from_image = await asyncio.to_thread(_is_picture, data)
-        return invoice
+        raise ServiceDown(_SERVICE_DOWN)
 
     async def _ask(self, content: list[Any]) -> RawDoc | None:
         """Один запрос. None = ответ не по схеме, стоит спросить ещё раз."""
@@ -303,17 +314,17 @@ class DemoReader:
 
 
 def make_reader(settings: Settings, on_usage: Callable[[int, int], None] | None = None) -> Reader:
-    """Очередь Gemini, Groq, Z.ai по заданным ключам, иначе Claude, без ключей — демо."""
+    """Своя модель или очередь Gemini, Groq, Z.ai, иначе Claude, без ключей — демо."""
     if settings.demo:
         return DemoReader()
     from faktura.chat import ChatReader, make_steps
 
     text, photo = make_steps(settings)
     if text:
-        return ChatReader(text, photo, on_usage)
+        return ChatReader(text, photo, on_usage, settings.photo_time)
     from anthropic import AsyncAnthropic
 
     client = AsyncAnthropic(
         api_key=settings.anthropic_api_key.get_secret_value(), timeout=120, max_retries=2
     )
-    return ClaudeReader(client, settings.model, on_usage)
+    return ClaudeReader(client, settings.model, on_usage, settings.photo_time)

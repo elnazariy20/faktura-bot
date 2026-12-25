@@ -20,6 +20,7 @@ from aiogram.methods import (
 from aiogram.types import Chat, File, Message, Update, User
 from openpyxl import load_workbook
 
+from faktura import bot as bot_module
 from faktura import texts
 from faktura.bot import FakturaBot, build_dispatcher
 from faktura.config import SAMPLES_DIR, Settings
@@ -291,7 +292,8 @@ async def test_every_real_sample_in_demo_mode(monkeypatch):
     [
         (LimitReached(daily=True, photo=True), texts.PHOTO_LIMIT),
         (LimitReached(daily=True, photo=False), texts.LIMIT_ALL),
-        (LimitReached(daily=False, photo=True), texts.SERVICE_DOWN),
+        (LimitReached(daily=False, photo=True), "через 5 минут"),
+        (ServiceDown(), "через 5 минут"),
     ],
 )
 async def test_service_limit_does_not_spend_user_limit(tmp_path, error, expected):
@@ -303,6 +305,21 @@ async def test_service_limit_does_not_spend_user_limit(tmp_path, error, expected
     client.reader.result = GOOD
     await client.file()
     assert client.store.count_today(1) == 1
+
+
+@pytest.mark.parametrize(("seconds", "shown"), [(0.3, True), (0, False)])
+async def test_long_reading_is_announced(tmp_path, monkeypatch, seconds, shown):
+    monkeypatch.setattr(bot_module, "STILL_AFTER", 0.05)
+
+    class Slow(FakeReader):
+        async def extract(self, data, mime):
+            await asyncio.sleep(seconds)
+            return await super().extract(data, mime)
+
+    calls = await Client(tmp_path, Slow(GOOD)).file()
+    said_texts = [c.text for c in calls if isinstance(c, EditMessageText)]
+    assert (said_texts[0] == texts.STILL_READING) == shown
+    assert "А-15" in said_texts[-1] and len(said_texts) == 1 + shown
 
 
 async def test_personal_limit_is_apart_from_the_common_one(tmp_path):

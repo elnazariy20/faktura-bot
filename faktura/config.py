@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 MAX_FILE_BYTES = 20 * 1024 * 1024  # предел скачивания у Telegram Bot API
@@ -15,7 +15,11 @@ SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="FB_", env_file=".env", extra="ignore", populate_by_name=True
+        env_prefix="FB_",
+        env_file=".env",
+        extra="ignore",
+        populate_by_name=True,
+        hide_input_in_errors=True,  # иначе ключи попадут в журнал
     )
 
     bot_token: SecretStr = SecretStr("")
@@ -36,6 +40,11 @@ class Settings(BaseSettings):
     zai_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="ZAI_API_KEY")
     zai_models: Annotated[tuple[str, ...], NoDecode] = ("glm-4.7-flash", "glm-4.5-flash")
     zai_vision_model: str = "glm-4.6v-flash"  # остальные бесплатные GLM картинок не видят
+    # Своя модель (vLLM, Ollama). Задана — документы не уходят ни в один внешний сервис
+    local_base_url: str = Field(default="", validation_alias="LOCAL_BASE_URL")
+    local_model: str = Field(default="", validation_alias="LOCAL_MODEL")
+    local_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="LOCAL_API_KEY")
+    photo_time: int = Field(default=60, ge=10)  # секунд на фото, со всеми моделями
     db_path: Path = Path("data/faktura.db")
     daily_limit: int = Field(default=20, ge=1)
     total_daily_limit: int = Field(default=200, ge=1)  # на всех, защищает счёт владельца
@@ -65,8 +74,27 @@ class Settings(BaseSettings):
             return tuple(part.strip() for part in value.split(",") if part.strip())
         return value
 
+    @field_validator("local_base_url", "local_model")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _local_is_complete(self) -> Settings:
+        """Опечатка в настройках не должна молча отправить документы наружу."""
+        given = self.local_base_url, self.local_model, self.local_api_key.get_secret_value()
+        if any(given) and not all(given[:2]):
+            raise ValueError("Для своей модели нужны и LOCAL_BASE_URL, и LOCAL_MODEL")
+        if self.local_base_url and not self.local_base_url.startswith(("http://", "https://")):
+            raise ValueError("LOCAL_BASE_URL должен начинаться с http:// или https://")
+        if "@" in self.local_base_url:
+            raise ValueError("Ключ пишите в LOCAL_API_KEY, а не в LOCAL_BASE_URL")
+        return self
+
     @property
     def demo(self) -> bool:
         """Без ключа API бот работает только на образцах."""
+        if self.local_base_url:
+            return False
         keys = (self.gemini_api_key, self.groq_api_key, self.zai_api_key, self.anthropic_api_key)
         return not any(key.get_secret_value() for key in keys)

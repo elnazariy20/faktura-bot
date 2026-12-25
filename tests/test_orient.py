@@ -12,7 +12,7 @@ from faktura import orient
 from faktura.chat import build_content
 from faktura.config import SAMPLES_DIR
 from faktura.extract import prepare
-from faktura.models import ServiceDown, Unreadable
+from faktura.models import NotInvoice, ServiceDown, Unreadable
 
 PHOTOS = ["07_photo_uz", "08_photo_rf", "09_photo_kg"]
 # На CI Tesseract обязан быть: иначе проверки молча пропадут.
@@ -120,7 +120,7 @@ def test_next_patch_decides(monkeypatch):
     assert same(straight(source), source)
 
 
-@pytest.mark.parametrize("letters", [(12, 13) * 3, (3, 0) * 3, (90, 80) * 3])
+@pytest.mark.parametrize("letters", [(12, 13) * 3, (90, 80) * 3])
 def test_unclear_photo_is_refused(monkeypatch, letters):
     fake_ocr(monkeypatch, *letters)
     with pytest.raises(Unreadable, match="Фото повёрнуто") as error:
@@ -160,21 +160,43 @@ def test_page_without_words_does_not_block_scan(monkeypatch, extra):
     assert orient.upright([source, extra]) == [source, extra]
 
 
-def test_photo_without_words_is_refused(monkeypatch):
-    monkeypatch.setattr(orient, "_letters", lambda patch: 0)
-    with pytest.raises(Unreadable):
+@pytest.mark.parametrize("turned", [0, 90])
+def test_picture_without_words_is_not_an_invoice(monkeypatch, turned):
+    """Обычная картинка: просьба повернуть фото здесь сбивает с толку."""
+    fake_ocr(monkeypatch, *(3, 0) * 6)
+    picture = photo("08_photo_rf").rotate(turned, expand=True)
+    with pytest.raises(NotInvoice):
+        prepare(jpeg(picture), "image/jpeg")
+    with pytest.raises(NotInvoice):
         orient.upright([back_page()])
+
+
+def test_unreadable_sideways_page_of_a_scan_is_not_skipped(monkeypatch):
+    source = photo("08_photo_rf")
+    side = source.rotate(90, expand=True)
+    monkeypatch.setattr(orient, "_straighten", _straighten_with({id(source): (90, 0)}))
+    with pytest.raises(Unreadable, match="повёрнуто"):
+        orient.upright([source, side])
+
+
+def test_slow_tesseract_is_not_a_broken_file(monkeypatch):
+    def slow(patch):
+        raise subprocess.TimeoutExpired("tesseract", 20)
+
+    monkeypatch.setattr(orient, "_letters", slow)
+    with pytest.raises(ServiceDown):
+        prepare(jpeg(photo("08_photo_rf").rotate(90, expand=True)), "image/jpeg")
 
 
 def _straighten_with(letters):
     real = orient._straighten
 
-    def run(page):
+    def run(page, alone):
         answers = list(letters.get(id(page), (0, 0)))
         orient._letters, saved = lambda patch: answers.pop(0) if answers else 0, orient._letters
         orient.ThreadPoolExecutor, pool = _InOrder, orient.ThreadPoolExecutor
         try:
-            return real(page)
+            return real(page, alone)
         finally:
             orient._letters, orient.ThreadPoolExecutor = saved, pool
 
@@ -227,5 +249,5 @@ def test_tiny_and_narrow_pictures(monkeypatch, size):
     noise = Image.effect_noise(size, 90).convert("RGB")
     try:
         straight(noise)
-    except Unreadable:
+    except (Unreadable, NotInvoice):
         pass

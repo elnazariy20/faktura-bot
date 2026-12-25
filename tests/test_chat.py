@@ -1,7 +1,9 @@
 """Модели без сети: настоящий aiohttp-клиент против локального сервера."""
 
+import asyncio
 import io
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -152,6 +154,8 @@ async def test_bad_answer_is_asked_again(api):
 async def test_no_network():
     with pytest.raises(ServiceDown):
         await ChatReader([Step("groq", "a", "k", "http://127.0.0.1:9/")], []).extract(PDF, "")
+    with pytest.raises(ServiceDown):
+        await ChatReader([Step("local", "a", "", "http://127.0.0.1:9/")], []).extract(PDF, "")
 
 
 def models(**keys):
@@ -172,6 +176,7 @@ def test_queue_order_and_models_without_sight(monkeypatch):
     assert "secret" not in repr(Step("zai", "m", "secret"))
 
 
+GEMINIS = [("gemini", "g1"), ("gemini", "g2"), ("gemini", "g3"), ("groq", "q1")]
 QUEUE = [("gemini", "g1"), ("groq", "q1"), ("zai", "z1")]
 GEMINI_DAY = 429, [{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
     {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}, {"retryDelay": "34s"},
@@ -210,6 +215,220 @@ async def test_all_limits_reached(api):
     assert len(got) == 3  # все на паузе: лишних запросов нет
 
 
+@pytest.mark.parametrize("other", [(401, {}), (404, {})])
+async def test_tomorrow_only_if_every_model_is_out_for_the_day(api, other):
+    """Gemini на паузе 5 минут, у Groq кончились сутки: ответ может быть уже через 5 минут."""
+    reader, _ = await api(other, limit(DAILY), steps=(QUEUE[:2], QUEUE[:2]))
+    for _ in range(2):  # и сразу, и для следующего документа
+        with pytest.raises(LimitReached) as error:
+            await reader.extract(PHOTO, "image/jpeg")
+        assert not error.value.daily
+
+
+async def test_models_that_misread_do_not_hide_the_daily_limit(api):
+    reader, _ = await api(limit(DAILY), ok("x"), ok("x"), steps=([], QUEUE[1:]))
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(PHOTO, "image/jpeg")
+    assert error.value.daily
+
+
+@pytest.mark.parametrize("behaviour", ["hang", "nonsense", "busy"])
+async def test_photo_never_takes_more_than_a_minute(api, monkeypatch, behaviour):
+    clock = [0.0]
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    reader, _ = await api(steps=([], [*GEMINIS, ("zai", "z1")]))
+
+    async def post(step, body, timeout):
+        assert timeout >= chat.MIN_TIME
+        if behaviour == "hang":
+            clock[0] += timeout
+            raise asyncio.TimeoutError
+        clock[0] += min(timeout, 9)
+        return (*(ok("нет") if behaviour == "nonsense" else (503, {})), 0.0)
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(reader, "_post", post)
+    monkeypatch.setattr(chat.asyncio, "sleep", sleep)
+    with pytest.raises(ServiceDown):
+        await reader.extract(PHOTO, "image/jpeg")
+    assert 25 < clock[0] <= 60
+
+
+async def test_photo_gives_gemini_forty_seconds_then_groq(api, monkeypatch):
+    clock, limits = [0.0], []
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    reader, _ = await api(steps=([], GEMINIS))
+
+    async def post(step, body, timeout):
+        limits.append((step.model, timeout))
+        if step.provider == "gemini":
+            clock[0] += timeout
+            raise asyncio.TimeoutError
+        return (*ok(), 0.0)
+
+    monkeypatch.setattr(reader, "_post", post)
+    assert (await reader.extract(PHOTO, "image/jpeg")).number == "7"
+    assert limits == [("g1", 20), ("g2", 20), ("q1", 20)]
+
+
+async def timeline(api, monkeypatch, steps, content, answers, start=0.0):
+    """answers: модель -> [(секунд, ответ)]. Ответ None = молчит. Возвращает [(начало, модель)]."""
+    clock, log = [0.0], []
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    reader, _ = await api(steps=(steps, steps))
+
+    async def post(step, body, timeout):
+        log.append((clock[0], step.model))
+        queue = answers[step.model]
+        seconds, answer = queue.pop(0) if len(queue) > 1 else queue[0]
+        clock[0] += min(seconds, timeout)
+        if answer is None or seconds > timeout:
+            raise asyncio.TimeoutError
+        return (*answer, 0.0)
+
+    async def sleep(seconds):
+        assert seconds >= 0
+        clock[0] += seconds
+
+    def build(*_):
+        clock[0] += start
+        return content
+
+    monkeypatch.setattr(reader, "_post", post)
+    monkeypatch.setattr(chat.asyncio, "sleep", sleep)
+    monkeypatch.setattr(chat, "build_content", build)
+    assert (await reader.extract(b"", "")).number == "7"
+    return log
+
+
+HANG, FULL = [(999, None)], [*GEMINIS, ("zai", "z1")]
+
+
+async def test_twenty_seconds_cover_both_tries(api, monkeypatch):
+    answers = {"g1": HANG, "g2": [(18, ok("мусор"))], "q1": [(2, ok())]}
+    log = await timeline(api, monkeypatch, FULL, [], answers)
+    assert log == [(0, "g1"), (20, "g2"), (38, "q1")]
+
+
+async def test_gemini_does_not_take_the_time_of_a_briefly_busy_groq(api, monkeypatch):
+    answers = {"g1": HANG, "g2": HANG, "q1": [(0, (503, {})), (2, ok())], "z1": [(0, (503, {}))]}
+    log = await timeline(api, monkeypatch, FULL, [], answers)
+    assert log[-1] == (41.5, "q1") and "g3" not in dict((m, t) for t, m in log)
+
+
+async def test_gemini_works_while_groq_waits_out_its_minute(api, monkeypatch):
+    minute = 429, {"error": {"details": [{"retryDelay": "12s"}]}}
+    answers = {"g1": HANG, "g2": HANG, "g3": HANG, "q1": [(0, minute), (1, ok())]}
+    log = await timeline(api, monkeypatch, GEMINIS, "x" * 50, answers)
+    assert log[2] == (30, "q1") and log[-1] == (42.5, "q1")
+    assert log[3][1].startswith("g") and log[3][0] < 32  # не простаивает, пока Groq занят
+
+
+async def test_slow_photo_preparation_leaves_time_for_groq(api, monkeypatch):
+    answers = {"g1": HANG, "g2": HANG, "q1": [(2, ok())]}
+    log = await timeline(api, monkeypatch, GEMINIS, [], answers, start=25)
+    assert log[-1] == (50, "q1")
+
+
+async def test_own_model_gets_all_the_time_there_is(api, monkeypatch):
+    seen = []
+    reader, _ = await api(steps=([], [("local", "own")]))
+    reader.photo_time = 300
+
+    async def post(step, body, timeout):
+        seen.append(timeout)
+        return (*ok(), 0.0)
+
+    monkeypatch.setattr(reader, "_post", post)
+    await reader.extract(PHOTO, "image/jpeg")
+    assert seen[0] > 250
+
+
+async def test_slow_preparation_counts_as_waiting(api, monkeypatch):
+    reader, got = await api(ok())
+    reader.photo_time = 0.05
+    monkeypatch.setattr(chat, "build_content", lambda *_: threading.Event().wait(0.5))
+    with pytest.raises(ServiceDown):
+        await reader.extract(PHOTO, "image/jpeg")
+    assert not got
+
+
+async def test_glm_nulls_and_bare_numbers_are_accepted(api):
+    """Так GLM отвечает на картинку, которая не документ: раньше ответ отбрасывался."""
+    no = {**dict.fromkeys(RAW), "is_invoice": False, "lines": []}
+    reader, got = await api(ok(no), steps=([], [("zai", "z1")]))
+    with pytest.raises(NotInvoice):
+        await reader.extract(PHOTO, "image/jpeg")
+    assert len(got) == 1
+    line = '{"name": "Болт", "qty": 1.10, "price": 5, "extra": 1}'
+    answer = '{"is_invoice": true, "number": 7, "seller": null, "lines": [' + line + ", null]}"
+    reader, _ = await api(ok(answer), steps=([], [("zai", "z1")]))
+    invoice = await reader.extract(PHOTO, "image/jpeg")
+    assert (invoice.number, invoice.seller.name, len(invoice.lines)) == ("7", None, 1)
+    assert str(invoice.lines[0].qty) == "1.10" and invoice.lines[0].total is None
+
+
+@pytest.mark.parametrize("bad", [
+    '{"is_invoice": true, "lines": [["y", "1"]]}', '{"is_invoice": true, "lines": "none"}',
+    '{"is_invoice": true, "lines": [], "seller": "ООО"}',
+    '{"is_invoice": true, "lines": [], "total_gross": {"value": "5"}}',
+    '{"is_invoice": true, "lines": [{"qty": true}]}',
+    '{"$defs": {}}', '{"is_invoice": "yes", "lines": []}', '{"is_invoice": true}', "[]", "",
+    json.dumps(chat._EXAMPLE), '{"a":' * 5000 + "1" + "}" * 5000,
+])  # fmt: skip
+def test_not_an_answer(bad):
+    with pytest.raises(ValueError):
+        chat._parse(bad)
+
+
+LOCAL_ENV = {"LOCAL_BASE_URL": "http://gpu:8000/v1/", "LOCAL_MODEL": "qwen-vl"}
+OUTSIDE = {"GEMINI_API_KEY": "g", "GROQ_API_KEY": "q", "ZAI_API_KEY": "z", "ANTHROPIC_API_KEY": "a"}
+
+
+def test_own_model_turns_off_every_outside_service():
+    settings = Settings(_env_file=None, **LOCAL_ENV, **OUTSIDE)
+    text, photo = make_steps(settings)
+    assert text == photo == [Step("local", "qwen-vl", "", "http://gpu:8000/v1/chat/completions")]
+    assert not settings.demo and isinstance(make_reader(settings), ChatReader)
+    assert not Settings(_env_file=None, **LOCAL_ENV).demo
+
+
+@pytest.mark.parametrize("broken", [
+    {"LOCAL_BASE_URL": "http://gpu:8000/v1"}, {"LOCAL_MODEL": "m"}, {"LOCAL_API_KEY": "k"},
+    {"LOCAL_BASE_URL": "gpu:8000", "LOCAL_MODEL": "m"},
+    {"LOCAL_BASE_URL": " ", "LOCAL_MODEL": "m"},
+    {"LOCAL_BASE_URL": "http://u:p@gpu/v1", "LOCAL_MODEL": "m"},
+])  # fmt: skip
+def test_half_filled_own_model_stops_the_bot(broken):
+    """Молча перейти на внешний сервис нельзя: документы ушли бы наружу."""
+    with pytest.raises(ValueError, match="LOCAL_BASE_URL") as error:
+        Settings(_env_file=None, **{**OUTSIDE, "GROQ_API_KEY": "secret-key"}, **broken)
+    assert "secret-key" not in str(error.value)
+
+
+LOCAL = [("local", "own")]
+
+
+@pytest.mark.parametrize(("data", "status"), [(PDF, 400), (PHOTO, 422)])
+async def test_own_model_request(api, data, status):
+    reader, got = await api((status, {}), ok(), steps=(LOCAL, LOCAL))
+    assert (await reader.extract(data, "")).number == "7"
+    first, second = (body for _, body in got)
+    assert first["response_format"]["type"] == "json_schema"
+    assert "response_format" not in second and "reasoning_effort" not in second
+
+
+async def test_own_model_failure_never_goes_outside(api, monkeypatch):
+    monkeypatch.setattr(chat, "URLS", {})
+    redirect = 307, {}
+    reader, got = await api(redirect, ok(), steps=(LOCAL, LOCAL))
+    with pytest.raises(ServiceDown):
+        await reader.extract(PDF, "")
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 2  # без паузы
+
+
 async def test_fenced_json_and_provider_fields(api):
     fenced = ok("```json\n" + json.dumps(RAW) + "\n```")
     reader, got = await api((401, {}), (401, {}), fenced, steps=(QUEUE, QUEUE))
@@ -243,9 +462,6 @@ async def test_zai_overload_is_not_a_limit(api):
     with pytest.raises(ServiceDown) as error:
         await reader.extract(PDF, "")
     assert not isinstance(error.value, LimitReached)
-
-
-GEMINIS = [("gemini", "g1"), ("gemini", "g2"), ("gemini", "g3"), ("groq", "q1")]
 
 
 async def test_hanging_provider_gives_way_to_the_next_one(api, monkeypatch):
@@ -362,7 +578,7 @@ def test_torg_inn_and_doubtful_labels():
     assert bind_printed(raw_doc(), two).seller.inn == PARTY["inn"]
 
 
-LOCAL = Path(__file__).parent / "pdf_local"  # чужие документы, в репозиторий не входят
+FOREIGN = Path(__file__).parent / "pdf_local"  # чужие документы, в репозиторий не входят
 
 
 @pytest.mark.parametrize(
@@ -375,7 +591,7 @@ LOCAL = Path(__file__).parent / "pdf_local"  # чужие документы, в
     ],
 )
 def test_real_documents(name, expected):
-    path = LOCAL / f"{name}.pdf"
+    path = FOREIGN / f"{name}.pdf"
     if not path.exists():
         pytest.skip("нет файла")
     text = build_content(path.read_bytes(), "application/pdf")
