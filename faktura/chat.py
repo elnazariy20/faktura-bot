@@ -194,6 +194,56 @@ def _drop_wrapped_rows(raw: RawDoc, rows: list[str]) -> None:
     raw.lines = kept
 
 
+# Графы официальных бланков: УПД и счёт-фактура, ТОРГ-12
+_UPD = {"unit": "2а", "qty": "3", "price": "4", "vat_rate": "7", "vat": "8", "total": "9"}
+_TORG = {"unit": "4", "qty": "10", "price": "11", "vat_rate": "13", "vat": "14", "total": "15"}
+
+
+def _item_cells(rows: list[str], total: str) -> list[dict[str, str]]:
+    """Ячейки каждой строки товара. Суммы бывают напечатаны чуть выше или ниже названия."""
+    tables = [{} if row.startswith(("Всего", "Итого")) else _cells(row) for row in rows]
+    items = []
+    for i, cells in enumerate(tables):
+        if not cells.get("1", "").isdigit():
+            continue
+        if total not in cells:
+            near = [
+                other
+                for other in (*tables[max(0, i - 1) : i], *tables[i + 1 : i + 2])
+                if "1" not in other and _AMOUNT.fullmatch(other.get(total, ""))
+            ]
+            if len(near) == 1:  # две — неизвестно, какая от этого товара
+                cells = near[0] | cells
+        items.append(cells)
+    return items
+
+
+def _bind_cells(raw: RawDoc, text: str) -> None:
+    """Числа строк берутся из граф бланка: модель принимает код единицы 796 за количество."""
+    if "[2а]" in text:
+        columns = _UPD
+    elif "ТОВАРНАЯ НАКЛАДНАЯ" in text and "[15]" in text:
+        columns = _TORG
+    else:
+        return
+    items = _item_cells(text.splitlines(), columns["total"])
+    if len(items) != len(raw.lines):
+        return
+    printed = {parse_decimal(cell) for cell in re.split(r"\||\[\d{1,2}[а-я]?\]|\n", text)}
+    for line, cells in zip(raw.lines, items, strict=True):
+        for name, column in columns.items():
+            cell = cells.get(column, "").rstrip("% ")
+            if name == "unit":
+                if cell and not _DASH.fullmatch(cell) and (line.unit or "0").isdigit():
+                    line.unit = cell
+            elif _AMOUNT.fullmatch(cell) and (value := parse_decimal(cell)) is not None:
+                if parse_decimal(getattr(line, name)) != value:
+                    setattr(line, name, str(value))
+            elif name in ("qty", "price") and (not cell or _DASH.fullmatch(cell)):
+                if parse_decimal(getattr(line, name)) not in printed:
+                    setattr(line, name, None)  # графа пустая, и такого числа на странице нет
+
+
 def _date_is_printed(date: str, text: str) -> bool:
     """Пустую дату модель может выдумать. Год должен быть на странице."""
     if not (year := re.match(r"(20\d\d)-", date)):
@@ -229,6 +279,7 @@ def bind_printed(raw: RawDoc, text: str) -> RawDoc:
     if "[2а]" in text:
         _drop_wrapped_rows(raw, text.splitlines())
     _bind_names(raw, text.splitlines())
+    _bind_cells(raw, text)
     if not raw.currency and _ROUBLES.search(text) and "белорус" not in text.lower():
         raw.currency = "RUB"
     if "[2а]" not in text:  # номера граф ТОРГ-12 значат другое

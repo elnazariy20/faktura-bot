@@ -16,7 +16,7 @@ from faktura import chat
 from faktura.chat import ChatReader, Step, bind_printed, build_content, make_steps
 from faktura.config import SAMPLES_DIR, Settings
 from faktura.edits import apply_edit
-from faktura.extract import RawDoc, _is_picture, make_reader
+from faktura.extract import RawDoc, _is_picture, make_reader, to_invoice
 from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.texts import card
 
@@ -597,7 +597,7 @@ def test_inn_and_dashed_total_come_from_the_page():
     assert (fixed.seller.inn, fixed.buyer.inn) == ("3600000000", "3664063243")
     assert fixed.total_gross == fixed.lines[0].total == "535808.00"
     printed = bind_printed(raw_doc(total_gross="7"), UPD.replace("[9] ---", "[9] 642 969,60"))
-    assert printed.total_gross == "7" and printed.lines[0].total is None
+    assert printed.total_gross == "7" and printed.lines[0].total == "642969.60"
 
 
 def test_torg_inn_and_doubtful_labels():
@@ -658,6 +658,53 @@ def test_torg_number_comes_from_the_page():
     row = "ТОВАРНАЯ НАКЛАДНАЯ | 2 | 01.09.2025 | _ | дата"
     assert bind_printed(raw_doc(number="25"), row).number == "2"
     assert bind_printed(raw_doc(), "ТОВАРНАЯ НАКЛАДНАЯ | _ | дата").number == "7"
+
+
+def numbers(line):
+    return line.unit, line.qty, line.price, line.vat_rate, line.vat, line.total
+
+
+def test_line_numbers_come_from_the_form_columns():
+    """Модель принимала код единицы 796 за количество, а «10 000» выше строки не видела."""
+    wrong = raw_doc().lines[0].model_dump() | {"unit": "796", "qty": "796", "total": "1"}
+    torg = """ТОВАРНАЯ НАКЛАДНАЯ | 2 | 01.09.2025
+[1] | [2] | [4] | [5] | [10] | [11] | [13] | [14] | [15]
+[1] 1 | [2] Лом | [4] шт | [5] 796 | [10] 2,000 | [11] 25 000,00 | [13] 20% | [14] 1,00 | [15] 6,00
+Итого | [10] 2,000 | [11] Х | [15] 6,00"""
+    line = bind_printed(raw_doc(lines=[wrong]), torg).lines[0]
+    assert numbers(line) == ("шт", "2.000", "25000.00", "20", "1.00", "6.00")
+    upd = """[1] | [1а] | [2] | [2а] | [3] | [4] | [5] | [7] | [8] | [9]
+[4] 10 000 | [5] 100 000 | [8] 22 000 | [9] 122 000
+[1] 1 | [1а] Лом | [2] 796 | [2а] шт | [3] 10 | [7] 22%
+Всего к оплате (9) | [5] 100 000 | [8] 22 000 | [9] 122 000"""
+    line = bind_printed(raw_doc(lines=[wrong]), upd).lines[0]
+    assert numbers(line) == ("шт", "10", "10000", "22", "22000", "122000")
+    # Строк в ответе и в бланке не поровну: чьи это числа, неизвестно.
+    assert bind_printed(raw_doc(lines=[wrong] * 2), upd).lines[0].qty == "796"
+
+
+def test_invented_quantity_is_dropped():
+    row = "[1] 1 | [1а] Лом | [2а] | [5] 45 000,00 | [8] 9 900,00 | [9] 54 900,00"
+    made_up = raw_doc().lines[0].model_dump() | {"qty": "45", "price": "1000", "unit": None}
+    line = bind_printed(raw_doc(lines=[made_up]), row).lines[0]
+    assert (line.qty, line.price, line.total) == (None, None, "54900.00")
+    # Число напечатано, но попало не в свою графу: решает модель.
+    assert bind_printed(raw_doc(lines=[made_up]), f"{row}\n45 | 1000").lines[0].qty == "45"
+
+
+@pytest.mark.parametrize(
+    ("read", "shown"),
+    [
+        ('ООО "Весна", 125047, г. Москва, тел. 1', 'ООО "Весна"'),
+        ('ООО "Абрис", ИНН 6729017878', 'ООО "Абрис"'),
+        ("ООО «А», г. Орёл", "ООО «А»"),
+        ("ООО «Дом», ООО «Дом»", "ООО «Дом», ООО «Дом»"),
+        (None, None),
+    ],
+)
+def test_party_name_has_no_address(read, shown):
+    raw = raw_doc(seller={"name": read, "inn": None})
+    assert to_invoice(raw).seller.name == shown
 
 
 def test_date_absent_from_the_page_is_dropped():
