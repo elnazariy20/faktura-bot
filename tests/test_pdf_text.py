@@ -1,0 +1,157 @@
+"""Колонки таблицы в тексте PDF. Повод: реальные бланки УПД и ТОРГ-12 с пустыми ячейками."""
+
+import io
+import time
+
+import pypdfium2 as pdfium
+import pytest
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+from faktura.groq import build_content
+from faktura.pdf_text import page_lines
+
+COLUMNS = [40, 60, 200, 240, 280, 330, 400, 480]
+CELLS = ["1", "Form 145x120", "", "796", "", "5 600,000", "5,00"]
+
+
+def draw(style="lines", turn=0, page_rotation=0):
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=A4)
+    width, height = A4
+    if page_rotation:
+        pdf.setPageRotation(page_rotation)
+    if turn:
+        pdf.translate(*{90: (width, 0), 180: (width, height), 270: (0, height)}[turn])
+        pdf.rotate(turn)
+    pdf.setFont("Helvetica", 9)
+    pdf.drawString(40, 560, "INVOICE No 225 of 26.01.2018, seller and buyer names")
+    for left, right, text in zip(COLUMNS, COLUMNS[1:], CELLS, strict=False):
+        if style == "rects":
+            pdf.rect(left, 500, right - left, 20)
+        pdf.drawRightString(right - 2, 506, text)
+    if style == "lines":
+        for x in COLUMNS:
+            pdf.line(x, 500, x, 520)
+    if style == "grid":
+        pdf.grid(COLUMNS, [500, 520])
+    pdf.save()
+    return out.getvalue()
+
+
+def text_of(data):
+    return page_lines(pdfium.PdfDocument(data)[0]).splitlines()
+
+
+@pytest.mark.parametrize("style", ["lines", "rects", "grid"])
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_empty_cells_keep_their_place(style, turn):
+    title, row = text_of(draw(style, turn))
+    assert title == "INVOICE No 225 of 26.01.2018, seller and buyer names"
+    assert row == "1 | Form 145x120 | _ | 796 | _ | 5 600,000 | 5,00"
+
+
+def test_page_rotation_flag_does_not_matter():
+    assert text_of(draw(turn=90, page_rotation=90)) == text_of(draw())
+
+
+def test_without_lines_gaps_are_used():
+    assert text_of(draw(""))[1] == "1 | Form 145x120 | 796 | 5 600,000 | 5,00"
+
+
+def test_sideways_page_is_read_as_text():
+    content = build_content(draw(turn=90), "")
+    assert isinstance(content, str) and "796 | _ | 5 600,000" in content
+
+
+def test_official_form_gets_column_numbers():
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=A4)
+    pdf.setFont("Helvetica", 9)
+    borders = [40 + 50 * i for i in range(10)]
+    rows = [[str(n) for n in range(1, 10)], ["1", "Scrap", "", "168", "", "20,930", "", "", "7,00"]]
+    for y, row in zip((520, 500), rows, strict=True):
+        for x in borders:
+            pdf.line(x, y, x, y + 20)
+        for x, text in zip(borders, row, strict=False):
+            pdf.drawString(x + 3, y + 6, text)
+    pdf.save()
+    numbers, line = text_of(out.getvalue())
+    assert numbers == " | ".join(f"[{n}]" for n in range(1, 10))
+    assert line == "[1] 1 | [2] Scrap | [4] 168 | [6] 20,930 | [9] 7,00"
+
+
+def table(borders, rows, separators=()):
+    step = 14
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=A4)
+    pdf.setFont("Helvetica", 9)
+    for x in borders:
+        pdf.line(x, 700 - step * len(rows), x, 720)
+    for no in separators:  # линия под строкой текста с этим номером
+        pdf.line(borders[0], 701 - step * no, borders[-1], 701 - step * no)
+    for no, cells in enumerate(rows):
+        for x, text in zip(borders, cells, strict=False):
+            pdf.drawString(x + 3, 705 - step * no, text)
+    pdf.save()
+    return text_of(out.getvalue())
+
+
+def test_rows_with_whole_sums_are_not_merged():
+    rows = [
+        ["1", "Chair", "10", "817 000", "8 170 000"],
+        ["", "Delivery", "", "", "500 000"],
+        ["", "Total", "", "", "8 670 000"],
+    ]
+    assert table([40, 60, 200, 260, 330, 400], rows) == [
+        "1 | Chair | 10 | 817 000 | 8 170 000",
+        "_ | Delivery | _ | _ | 500 000",
+        "_ | Total | _ | _ | 8 670 000",
+    ]
+
+
+def test_wrapped_row_does_not_join_column_numbers():
+    numbers = [str(n) for n in range(1, 10)]
+    rows = [numbers, ["", "Scrap"], ["1", "metal", "", "168", "", "20,930", "", "", "7,00"]]
+    lines = table([40 + 50 * i for i in range(10)], rows, separators=[0])
+    assert lines[0] == " | ".join(f"[{n}]" for n in numbers)
+    assert lines[1] == "[1] 1 | [2] Scrap metal | [4] 168 | [6] 20,930 | [9] 7,00"
+
+
+@pytest.mark.parametrize("kind", ["wide", "many"])
+def test_heavy_drawing_does_not_hang(kind):
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=(14000, 800) if kind == "wide" else A4)
+    pdf.setFont("Helvetica", 9)
+    if kind == "wide":
+        for i in range(3000):
+            pdf.line(4 * i, 0, 4 * i, 800)
+        for y in range(50, 790, 12):
+            pdf.drawString(20, y, "Invoice 77 total 1500.00 " * 20)
+    else:
+        for i in range(60_000):
+            pdf.rect(i % 500, i % 800, 6, 6)
+        pdf.drawString(20, 400, "Invoice 77 total 1500.00")
+    pdf.save()
+    started = time.perf_counter()
+    assert "1500.00" in "".join(text_of(out.getvalue()))
+    assert time.perf_counter() - started < 5
+
+
+WRAPPED = [
+    ["1", "Form rectangular", "5,000", "5,00", "25,00"],
+    ["", "145x120"],
+    ["2", "Box", "1,000", "7,00", "7,00"],
+]
+
+
+def test_wrapped_name_joins_its_row():
+    lines = table([40, 60, 200, 260, 330, 400], WRAPPED, separators=[1])
+    assert lines[0] == "1 | Form rectangular 145x120 | 5,000 | 5,00 | 25,00"
+    assert lines[1] == "2 | Box | 1,000 | 7,00 | 7,00"
+
+
+def test_without_row_lines_nothing_is_joined():
+    """Непонятно, чьё «145x120»: первой строки или второй."""
+    lines = table([40, 60, 200, 260, 330, 400], WRAPPED)
+    assert [line.split(" | ")[1] for line in lines] == ["Form rectangular", "145x120", "Box"]

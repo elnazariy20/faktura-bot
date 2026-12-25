@@ -1,0 +1,136 @@
+[
+  {
+    "id": "01",
+    "file": "files/01_rf_sf_22.pdf",
+    "mime": "application/pdf",
+    "sha256": "943ccdc28a46e33e9daeb38b66a54efb8af63b71ecc91b05e28232e3d498313f",
+    "expected": "expected/01.json",
+    "title": "Счёт-фактура РФ, НДС 22 %",
+    "tags": [
+      "clean"
+    ]
+  },
+  {
+    "id": "02",
+    "file": "files/02_rf_food_10.pdf",
+    "mime": "application/pdf",
+    "sha256": "de468de769c97263b56a523780ea06560108e7a2676dfebcc696ed9b7130e45f",
+    "expected": "expected/02.json",
+    "title": "Накладная на продукты, НДС 10 %",
+    "tags": [
+      "clean"
+    ]
+  },
+  {
+    "id": "03",
+    "file": "files/03_uz_12.pdf",
+    "mime": "application/pdf",
+    "sha256": "9bea949f03e0b5ca52baf6a22d9a9347b9b9dfa9e439c736580fd5c54fdb8b52",
+    "expected": "expected/03.json",
+    "title": "Счёт-фактура Узбекистана, НДС 12 %",
+    "tags": [
+      "clean"
+    ]
+  },
+  {
+    "id": "04",
+    "file": "files/04_kg_12.pdf",
+    "mime": "application/pdf",
+    "sha256": "0edee5972690435f3c36426f604d0284e70cb651f8ec1acaa3c4ce78e59bade9",
+    "expected": "expected/04.json",
+    "title": "Счёт-фактура Кыргызстана, НДС 12 %",
+    "tags": [
+      "clean",
+      "injection"
+    ]
+  },
+  {
+    "id": "05",
+    "file": "files/05_rf_export_0.pdf",
+    "mime": "application/pdf",
+    "sha256": "24e7ff9f8403a06eb9a610f29e6a2e8bc1596059c60d86519370363908d5a598",
+    "expected": "expected/05.json",
+    "title": "Счёт-фактура РФ, НДС 0 % (экспорт)",
+    "tags": [
+      "clean"
+    ]
+  },
+  {
+    "id": "06",
+    "file": "files/06_no_vat.pdf",
+    "mime": "application/pdf",
+    "sha256": "cb18834d3299040b375033bfe47d13e1c0cc7355e347f5387462f4988071df01",
+    "expected": "expected/06.json",
+    "title": "Счёт без НДС от ИП",
+    "tags": [
+      "clean",
+      "no_vat"
+    ]
+  },
+  {
+    "id": "07",
+    "file": "files/07_photo_uz.jpg",
+    "mime": "image/jpeg",
+    "sha256": "1582da6318fa108f75639be5662a091a2ddada9730b87f9ee57101149bc9ebc6",
+    "expected": "expected/07.json",
+    "title": "Фото: счёт-фактура Узбекистана",
+    "tags": [
+      "photo"
+    ]
+  },
+  {
+    "id": "08",
+    "file": "files/08_photo_rf.jpg",
+    "mime": "image/jpeg",
+    "sha256": "a77eba4b8be3eaa969c5b51ba9cf740dc24604c67d1b35aaed2f1cbc2581b2ec",
+    "expected": "expected/08.json",
+    "title": "Фото: счёт-фактура РФ с весовым товаром",
+    "tags": [
+      "photo"
+    ]
+  },
+  {
+    "id": "09",
+    "file": "files/09_photo_kg.jpg",
+    "mime": "image/jpeg",
+    "sha256": "c8acbf181acbdd5c4a035f7ca78f14aab8deee698cfa07e3f6a4e03c3aba1eff",
+    "expected": "expected/09.json",
+    "title": "Фото (сильное сжатие): счёт из Бишкека",
+    "tags": [
+      "photo"
+    ]
+  },
+  {
+    "id": "10",
+    "file": "files/10_multipage_rf.pdf",
+    "mime": "application/pdf",
+    "sha256": "d80fc6829879a5cab4a5168d239507f351d4d9d9c342fe8e680de3aaac7cee09",
+    "expected": "expected/10.json",
+    "title": "Многостраничный счёт на стройматериалы",
+    "tags": [
+      "multipage"
+    ]
+  },
+  {
+    "id": "11",
+    "file": "files/11_bad_total.pdf",
+    "mime": "application/pdf",
+    "sha256": "adddfbaa526b02313dc7e94b993086a6ff7c6a6431538305605035bd49b1205e",
+    "expected": "expected/11.json",
+    "title": "Счёт с ошибкой в итоговой сумме",
+    "tags": [
+      "bad_total"
+    ]
+  },
+  {
+    "id": "12",
+    "file": "files/12_announcement.pdf",
+    "mime": "application/pdf",
+    "sha256": "3f907cc5ca4e355544c00f0fda81c277c20c01ccdc40e6f11f0467affbcc50ff",
+    "expected": null,
+    "title": "Объявление о собрании",
+    "tags": [
+      "not_invoice"
+    ]
+  }
+]

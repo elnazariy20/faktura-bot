@@ -1,0 +1,21 @@
+# /etc/systemd/system/faktura-bot.service
+[Unit]
+Description=Faktura Bot (Telegram)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=faktura
+WorkingDirectory=/srv/faktura-bot
+ExecStart=/srv/faktura-bot/.venv/bin/python -m faktura
+Restart=always
+RestartSec=10
+MemoryMax=700M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/faktura-bot/data
+
+[Install]
+WantedBy=multi-user.target

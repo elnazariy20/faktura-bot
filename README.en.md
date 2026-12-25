@@ -1,0 +1,51 @@
+# Faktura Bot
+
+[Русский](README.md)
+
+A Telegram bot that reads invoices (PDF or photo), checks the arithmetic and tax IDs, and exports to Excel and XML after a person confirms the result. The bot's interface is in Russian. Try it: [@kamyuter_exsel_bot](https://t.me/kamyuter_exsel_bot), command `/demo`.
+
+| Input (the printed total is wrong on purpose) | Excel export |
+|---|---|
+| ![Invoice](docs/img/invoice.png) | ![Excel](docs/img/excel.png) |
+
+## How it works
+
+1. **Read.** A language model copies the printed fields without calculating or correcting anything; numbers and dates are put into one standard format. Anything not visible stays empty. PDF columns come from the drawn table lines, so empty cells in official Russian forms do not shift the numbers.
+2. **Check.** Plain `Decimal` code, no AI: quantity × price, VAT, totals, and Russian tax ID check digits (length only for Uzbekistan and Kyrgyzstan).
+3. **Confirm.** Nothing is stored until the user presses Save. Header and line fields can be corrected in the chat, and the checks run again. If there is not enough data for a check, the bot says what was not checked.
+4. **Export.** `/export` returns an Excel file with all documents and line items. A button under each document returns XML.
+
+The bot warns when the same document (tax ID, number and date) was already saved.
+
+## Run it
+
+Python 3.10+ is required.
+
+```bash
+python -m venv .venv
+.venv/Scripts/pip install -e ".[dev]"     # Linux/macOS: .venv/bin/pip
+cp .env.example .env                      # set FB_BOT_TOKEN from @BotFather
+.venv/Scripts/python -m faktura
+```
+
+Without a model key the bot runs in demo mode: `/demo` walks through 12 fictional samples with pre-recorded answers, and each card is labelled "ДЕМО". With a key it reads any invoice:
+
+- `GROQ_API_KEY`: `gpt-oss-120b` reads PDFs that contain text; `qwen3.8-27b` reads photos and scans (up to 3 pages), because `gpt-oss-120b` cannot see images.
+- `ANTHROPIC_API_KEY`: Claude reads everything. Used when there is no Groq key.
+
+Tests: `.venv/Scripts/python -m pytest -q`
+
+## Accuracy
+
+On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly (Groq, 25 Dec 2026). These are 9 PDFs and 3 simulated photos, and the prompt was tuned on them, so real documents may score lower. The bot was also run on 4 third-party PDFs found online (filled-in УПД and ТОРГ-12 forms): number, date, quantities, prices and totals were correct in all four, with small slips in names. Column parsing was fixed using these files, so this is not an independent measurement. Details: [docs/accuracy.md](docs/accuracy.md). To repeat it (12 API requests), run `scripts/eval.py --yes`.
+
+## Limits
+
+- The XML is a simple format of our own (described in `faktura/export.py`). Loading it into 1C needs an import rule for the specific configuration, and it has not been tested in a real 1C.
+- Documents are sent to Groq or the Claude API. Agree this with the client before using real ones.
+- Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
+- Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
+- Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Rotate sideways scans first.
+- The Dockerfile has not been built yet. A systemd unit is in [deploy/](deploy/faktura-bot.service).
+
+All companies, people and tax IDs in `samples/` are fictional.

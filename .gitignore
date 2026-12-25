@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.orkestr/
+.env
+data/
+
+# Внутренние заметки, в репозиторий не входят
+ORKESTR_HOLAT.md
+docs/reja.md
+docs/tushuntirish.md

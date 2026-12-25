@@ -1,0 +1,6 @@
+.git
+.venv
+.env
+.orkestr
+data
+**/__pycache__
