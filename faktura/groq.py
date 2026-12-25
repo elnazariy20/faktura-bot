@@ -15,7 +15,7 @@ import pypdfium2 as pdfium
 from pydantic import ValidationError
 
 from faktura.extract import MIN_TEXT, PDF_LOCK, SYSTEM_PROMPT, RawDoc, prepare, to_invoice
-from faktura.models import Invoice, ServiceDown, Unreadable
+from faktura.models import Invoice, LimitReached, ServiceDown, Unreadable
 from faktura.orient import upright
 from faktura.pdf_text import page_lines
 
@@ -168,6 +168,13 @@ class GroqReader:
                 return None
             if status == 413:
                 raise Unreadable("Документ слишком большой. Разделите его на части.")
+            if status == 429:
+                reason = str(error.get("message")) if isinstance(error, dict) else ""
+                # Минутный лимит отпускает за минуту, поэтому долгое ожидание тоже суточный.
+                daily = "per day" in reason or wait > MAX_WAIT
+                raise LimitReached(
+                    daily=daily, photo=isinstance(body["messages"][1]["content"], list)
+                )
             raise ServiceDown(DOWN)
         try:
             choice = payload["choices"][0]

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -61,4 +61,18 @@ def test_usage_per_utc_day(store, monkeypatch):
     store.add_usage(1)
     assert store.count_today(1) == 2
     monkeypatch.setattr(store_module, "_today", lambda: date(2026, 12, 24))
+    assert store.count_today(1) == 0
+
+
+def test_refund_goes_to_the_day_it_was_spent(store, monkeypatch):
+    day = store.add_usage(1)
+    store.add_usage(1)
+    monkeypatch.setattr("faktura.store._today", lambda: day + timedelta(days=1))
+    store.add_usage(1)
+    store.refund_usage(1, day)
+    assert store.count_today(1) == 1
+    monkeypatch.setattr("faktura.store._today", lambda: day)
+    assert store.count_today(1) == 1
+    for _ in range(3):
+        store.refund_usage(1, day)
     assert store.count_today(1) == 0

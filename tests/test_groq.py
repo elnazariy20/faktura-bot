@@ -14,7 +14,7 @@ from faktura.config import SAMPLES_DIR, Settings
 from faktura.edits import apply_edit
 from faktura.extract import _is_picture, make_reader
 from faktura.groq import GroqReader, build_content
-from faktura.models import NotInvoice, ServiceDown, Unreadable
+from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.texts import card
 
 PARTY = {"name": "ООО", "inn": "0012045782"}
@@ -44,8 +44,9 @@ async def api():
 
         async def handle(request):
             got.append((request.headers["Authorization"], await request.json()))
-            status, body = queue.pop(0)
-            return web.json_response(body, status=status, headers={"retry-after": "0"})
+            status, body, *wait = queue.pop(0)
+            headers = {"retry-after": wait[0] if wait else "0"}
+            return web.json_response(body, status=status, headers=headers)
 
         app = web.Application(client_max_size=50_000_000)
         app.router.add_post("/", handle)
@@ -166,3 +167,45 @@ def test_stamp_does_not_mix_with_rows():
 
 def test_scan_is_marked_as_picture():
     assert _is_picture(PHOTO) and _is_picture(scan(1)) and not _is_picture(PDF)
+
+
+def limit(message="Rate limit reached on tokens per minute (TPM): Limit 8000", wait="600"):
+    return 429, {"error": {"message": message, "code": "rate_limit_exceeded"}}, wait
+
+
+DAILY = "Rate limit reached for model `m` on tokens per day (TPD): Limit 200000, Used 199900"
+
+
+@pytest.mark.parametrize(("data", "mime", "photo"), [
+    (PDF, "application/pdf", False), (PHOTO, "image/jpeg", True),
+])  # fmt: skip
+async def test_daily_limit_is_told_apart(api, data, mime, photo, caplog):
+    reader, got = await api(limit(DAILY))
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(data, mime)
+    assert (error.value.daily, error.value.photo) == (True, photo)
+    assert len(got) == 1  # сутки не ждём
+    assert "Used" not in caplog.text
+
+
+async def test_minute_limit_is_not_called_daily(api):
+    reader, _ = await api(*[limit(wait="0")] * 51)
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(PDF, "application/pdf")
+    assert not error.value.daily
+
+
+async def test_overload_is_not_a_limit(api):
+    reader, _ = await api(*[(503, {})] * 51)
+    with pytest.raises(ServiceDown) as error:
+        await reader.extract(PDF, "application/pdf")
+    assert not isinstance(error.value, LimitReached)
+
+
+def test_service_line_shows_only_name_and_sum():
+    line = {"name": "Консультация", "total": "12000"}
+    invoice = Invoice(lines=[line, {**line, "qty": "2"}, {**line, "vat_rate": "20", "vat": "2000"}])
+    text = card(invoice, [], None, False)
+    assert "1. Консультация: 12\u00a0000,00\n" in text
+    assert "2. Консультация: 2 ед. × не указано, всего" in text  # количество напечатано: видно
+    assert "3. Консультация: 12\u00a0000,00\n" in text

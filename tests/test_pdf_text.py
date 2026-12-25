@@ -9,7 +9,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 from faktura.groq import build_content
-from faktura.pdf_text import page_lines
+from faktura.pdf_text import _Border, _Char, _lines, page_lines
 
 COLUMNS = [40, 60, 200, 240, 280, 330, 400, 480]
 CELLS = ["1", "Form 145x120", "", "796", "", "5 600,000", "5,00"]
@@ -155,3 +155,61 @@ def test_without_row_lines_nothing_is_joined():
     """Непонятно, чьё «145x120»: первой строки или второй."""
     lines = table([40, 60, 200, 260, 330, 400], WRAPPED)
     assert [line.split(" | ")[1] for line in lines] == ["Form rectangular", "145x120", "Box"]
+
+
+def typed(*pieces):
+    """Символы без шрифта: (x, y, текст), ширина буквы 3, высота 7."""
+    return [
+        _Char(x + 3 * i, y, x + 3 * i + 3, y + 7, char)
+        for x, y, text in pieces
+        for i, char in enumerate(text)
+        if char != " "
+    ]
+
+
+FORM = "Общество с Ограниченной Ответственностью"
+
+
+def test_legal_form_above_the_name_joins_it():
+    # УПД № 703: форма покупателя напечатана строкой выше, над его названием.
+    chars = typed(
+        (570, 476, FORM), (90, 467, "Продавец:"), (250, 467, 'ООО "Завод"'),
+        (490, 467, "Покупатель:"), (570, 467, '"ВОРОНЕЖ-ВТОРМЕТ"'), (760, 467, "(6)"),
+    )  # fmt: skip
+    assert _lines(chars, [], []) == [
+        f'Продавец: | ООО "Завод" | Покупатель: | {FORM} "ВОРОНЕЖ-ВТОРМЕТ" | (6)'
+    ]
+
+
+def test_both_legal_forms_join_their_own_names():
+    chars = typed(
+        (90, 476, FORM), (400, 476, "Акционерное общество"),
+        (90, 467, "«Альфа»"), (400, 467, "«Бета»"),
+    )  # fmt: skip
+    assert _lines(chars, [], []) == [f"{FORM} «Альфа» | Акционерное общество «Бета»"]
+
+
+@pytest.mark.parametrize(
+    "below",
+    [
+        (570, 440, '"ВТОРМЕТ"'),  # далеко
+        (90, 467, '"ВТОРМЕТ"'),  # другая колонка
+        (570, 467, 'ООО "ВТОРМЕТ"'),  # форма уже есть
+        (570, 467, "394088, Воронеж"),  # не название
+    ],
+)
+def test_legal_form_stays_when_the_name_is_not_under_it(below):
+    assert _lines(typed((570, 476, FORM), below), [], []) == [FORM, below[2]]
+
+
+def test_legal_form_joins_the_name_inside_a_table():
+    borders = [_Border(x, 460, 490) for x in (80, 240, 480, 560, 800)]
+    chars = typed((570, 476, FORM), (90, 467, "Кому"), (570, 467, '"ВТОРМЕТ"'))
+    assert _lines(chars, borders, []) == [f'Кому | _ | _ | {FORM} "ВТОРМЕТ"']
+
+
+@pytest.mark.parametrize("borders", [[], [_Border(x, 460, 490) for x in (80, 240, 480, 560, 800)]])
+def test_legal_form_next_to_its_label_is_not_torn_off(borders):
+    chars = typed((90, 476, "Продавец:"), (250, 476, FORM), (250, 467, '"Завод"'))
+    first = _lines(chars, borders, [])[0]
+    assert first.startswith(f"Продавец: | {FORM}")

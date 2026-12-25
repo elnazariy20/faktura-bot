@@ -24,7 +24,7 @@ from faktura import texts
 from faktura.bot import FakturaBot, build_dispatcher
 from faktura.config import SAMPLES_DIR, Settings
 from faktura.extract import make_reader
-from faktura.models import Invoice, NotInvoice, ServiceDown, Unreadable
+from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.store import Store
 
 GOOD = Invoice.model_validate(
@@ -284,3 +284,22 @@ async def test_every_real_sample_in_demo_mode(monkeypatch):
         assert ("замечаний: 1" in said(calls)) == bad, title
         await client.press(buttons(calls)["Сохранить как есть" if bad else "Сохранить"])
     assert len(client.store.list_invoices(1)) == 11
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (LimitReached(daily=True, photo=True), texts.PHOTO_LIMIT),
+        (LimitReached(daily=True, photo=False), texts.LIMIT_ALL),
+        (LimitReached(daily=False, photo=True), texts.SERVICE_DOWN),
+    ],
+)
+async def test_service_limit_does_not_spend_user_limit(tmp_path, error, expected):
+    client = Client(tmp_path, FakeReader(error), daily_limit=1)
+    for _ in range(3):
+        assert expected in said(await client.file())
+    assert client.reader.count == 3
+    assert client.store.count_today(1) == client.store.count_today_all() == 0
+    client.reader.result = GOOD
+    await client.file()
+    assert client.store.count_today(1) == 1

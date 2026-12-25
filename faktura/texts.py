@@ -26,6 +26,11 @@ SEND_FILE = "Пришлите PDF или фото документа. Образ
 READING = "Читаю документ…"
 TOO_BIG = "Файл больше 20 МБ. Пришлите файл поменьше."
 LIMIT = "На сегодня лимит исчерпан: {limit} документов. Завтра можно продолжить."
+PHOTO_LIMIT = (
+    "На сегодня исчерпан общий лимит распознавания фото и сканов. "
+    "Пришлите этот документ в PDF от поставщика (с текстом, не скан) или попробуйте фото завтра. "
+    "Эта попытка не списана с вашего лимита."
+)
 NOT_INVOICE = "Это не похоже на счёт-фактуру или накладную. Ничего не сохранено."
 SERVICE_DOWN = "Сервис распознавания сейчас недоступен. Попробуйте ещё раз через пару минут."
 FAILED = "Что-то пошло не так, документ не обработан. Попробуйте ещё раз."
@@ -81,6 +86,9 @@ def card(
     ]
     lines = zip(inv.lines, net_rows(inv), row_totals(inv), strict=True)
     for no, (line, net, total) in enumerate(islice(lines, MAX_CARD_LINES), 1):
+        if line.qty is None and line.price is None:  # услуга: в документе только сумма
+            rows.append(f"{no}. {_text(line.name)}: {money(total)}")
+            continue
         rows.append(
             f"{no}. {_text(line.name)}: {_number(line.qty)} {_text(line.unit or 'ед.', 12)} × "
             f"{money(line.price)}, {_amount(line, net, total)}"

@@ -172,3 +172,12 @@ class Unreadable(Exception):
 
 class ServiceDown(Exception):
     """Сервис распознавания недоступен. Можно повторить позже."""
+
+
+class LimitReached(ServiceDown):
+    """Исчерпан лимит самого сервиса (429): документ не прочитан, пользователь не виноват."""
+
+    def __init__(self, *, daily: bool, photo: bool) -> None:
+        super().__init__(f"daily={daily}, photo={photo}")
+        self.daily = daily
+        self.photo = photo

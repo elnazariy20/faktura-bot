@@ -27,6 +27,12 @@ _SOFT_HYPHEN = "\xad"  # перенос слова, PDFium отдаёт его �
 MAX_SEGMENTS = 20_000  # больше — это чертёж или узор, колонки ищем по промежуткам
 MAX_BORDERS = 60  # вертикальных линий в одной строке
 _NUMBER = re.compile(r"[-−\d\s.,%]*\d[-−\d\s.,%]*")
+_LEGAL_FORM = re.compile(
+    r"общество с (ограниченной|дополнительной) ответственностью"
+    r"|((непубличное|публичное|закрытое|открытое) )?акционерное общество|[пнзо]?ао|ооо",
+    re.IGNORECASE,
+)
+_QUOTES = "\"«“„'"
 _MIN_LINE = 4.0  # короче — штрих буквы или значка
 _SAME_LINE = 3.0  # двойная граница и соседние прямоугольники дают почти одинаковые линии
 
@@ -141,6 +147,38 @@ def _join(chars: list[_Char], separator: str) -> str:
     return line
 
 
+def _pieces(row: list[_Char]) -> list[list[_Char]]:
+    """Куски строки, между которыми промежуток шире пробела."""
+    pieces = [[row[0]]]
+    edge = row[0].right
+    for char in row[1:]:
+        if char.left - edge > max(3.0, (char.top - char.bottom) * 0.5):
+            pieces.append([])
+        pieces[-1].append(char)
+        edge = max(edge, char.right)
+    return pieces
+
+
+def _join_legal_forms(rows: list[list[_Char]]) -> list[list[_Char]]:
+    """Форма компании, напечатанная отдельной строкой над названием, уходит к названию.
+
+    Иначе «Общество с ограниченной ответственностью» остаётся без подписи и теряется.
+    """
+    for upper, lower in pairwise(rows):
+        forms = [(form, _join(form, " ")) for form in _pieces(upper)]
+        if not all(_LEGAL_FORM.fullmatch(text) for _, text in forms):
+            continue  # рядом есть подпись «Продавец:», форму от неё отрывать нельзя
+        for form, text in forms:
+            for name in _pieces(lower):
+                close = form[0].bottom - name[0].top < form[0].top - form[0].bottom
+                under = name[0].left < form[-1].right and form[0].left < name[-1].right
+                if close and under and name[0].text in _QUOTES:
+                    lower[lower.index(name[0])] = name[0]._replace(text=f"{text} {name[0].text}")
+                    upper[:] = [char for char in upper if char not in form]
+                    break
+    return [row for row in rows if row]
+
+
 def _row_cells(row: list[_Char], borders: list[_Border]) -> list[_Cell]:
     """Ячейки строки таблицы. Пустой список = строка не в таблице."""
     middle = (row[0].bottom + row[0].top) / 2
@@ -233,11 +271,13 @@ def _lines(
             rows[-1].append(char)
         else:
             rows.append([char])
+    for row in rows:
+        row.sort()
+    rows = _join_legal_forms(rows)
     # Группа — строки текста между двумя горизонтальными линиями таблицы.
     groups: list[list[tuple[list[_Char], list[_Cell]]]] = []
     above = 0.0
     for row in rows:
-        row.sort()
         cells = _row_cells(row, borders)
         middle = (row[0].bottom + row[0].top) / 2
         joined = False

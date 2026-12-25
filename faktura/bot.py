@@ -32,7 +32,7 @@ from faktura.config import MAX_FILE_BYTES, SAMPLES_DIR, Settings
 from faktura.edits import HEADER_FIELDS, LINE_FIELDS, apply_edit, field_label
 from faktura.export import to_xlsx, to_xml
 from faktura.extract import Reader, make_reader
-from faktura.models import Invoice, NotInvoice, ServiceDown, Unreadable
+from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.orient import tesseract_ready
 from faktura.store import Store
 from faktura.validate import validate
@@ -238,7 +238,7 @@ class FakturaBot:
                 if self.store.count_today_all() >= self.settings.total_daily_limit:
                     await message.answer(texts.LIMIT_ALL)
                     return
-                self.store.add_usage(user_id)
+                day = self.store.add_usage(user_id)
             status = await message.answer(texts.READING)
             try:
                 async with self.slots:
@@ -247,6 +247,12 @@ class FakturaBot:
                 await _replace(status, texts.NOT_INVOICE)
             except Unreadable as exc:
                 await _replace(status, str(exc))
+            except LimitReached as exc:
+                self.store.refund_usage(user_id, day)
+                if not exc.daily:
+                    await _replace(status, texts.SERVICE_DOWN)
+                else:
+                    await _replace(status, texts.PHOTO_LIMIT if exc.photo else texts.LIMIT_ALL)
             except ServiceDown:
                 await _replace(status, texts.SERVICE_DOWN)
             except Exception as exc:  # в журнал только тип ошибки: текст может содержать данные

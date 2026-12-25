@@ -102,12 +102,22 @@ class Store:
             ).fetchone()
         return int(row[0])
 
-    def add_usage(self, user_id: int) -> None:
+    def add_usage(self, user_id: int) -> date:
+        """Возвращает день, на который записана попытка: он нужен для возврата."""
+        day = _today()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO usage (user_id, day, count) VALUES (?, ?, 1) "
                 "ON CONFLICT (user_id, day) DO UPDATE SET count = count + 1",
-                (user_id, _today().isoformat()),
+                (user_id, day.isoformat()),
+            )
+        return day
+
+    def refund_usage(self, user_id: int, day: date) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE usage SET count = count - 1 WHERE user_id = ? AND day = ? AND count > 0",
+                (user_id, day.isoformat()),
             )
 
     def close(self) -> None:
