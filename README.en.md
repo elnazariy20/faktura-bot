@@ -30,8 +30,11 @@ cp .env.example .env                      # set FB_BOT_TOKEN from @BotFather
 
 Without a model key the bot runs in demo mode: `/demo` walks through 12 fictional samples with pre-recorded answers, and each card is labelled "ДЕМО". With a key it reads any invoice:
 
+- `GEMINI_API_KEY`: `gemini-3.8-flash`, `gemini-3.6-flash` and `gemini-4-hydrogen` read PDFs and photos.
 - `GROQ_API_KEY`: `gpt-oss-120b` reads PDFs that contain text; `qwen3.8-27b` reads photos and scans (up to 3 pages), because `gpt-oss-120b` cannot see images.
-- `ANTHROPIC_API_KEY`: Claude reads everything. Used when there is no Groq key.
+- `ZAI_API_KEY`: `glm-4.7-flash` and `glm-4.5-flash` read PDFs that contain text; `glm-4.6v-flash` reads photos and scans.
+- Several keys form a queue in this order: when one model hits its limit or is down, the next one reads the document.
+- `ANTHROPIC_API_KEY`: Claude reads everything. Used when there are no other keys.
 
 Tests: `.venv/Scripts/python -m pytest -q`
 
@@ -42,10 +45,10 @@ On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly
 ## Limits
 
 - The XML is a simple format of our own (described in `faktura/export.py`). Loading it into 1C needs an import rule for the specific configuration, and it has not been tested in a real 1C.
-- Documents are sent to Groq or the Claude API. Agree this with the client before using real ones.
+- Documents are sent to the model provider (Google, Groq, Z.ai or Anthropic). On the free Gemini tier Google uses submitted data to improve its models. Agree this with the client before using real ones.
 - Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
 - Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
-- Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Sideways and upside-down photos are turned upright before reading; if the bot cannot tell which way is up, it asks for a straight photo (blurry or handwritten ones may be refused). For scanned PDFs this applies to the Groq reader.
+- Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Sideways and upside-down photos are turned upright before reading; if the bot cannot tell which way is up, it asks for a straight photo (blurry or handwritten ones may be refused). For scanned PDFs this applies to the Gemini, Groq and Z.ai readers.
 - The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service); it also needs the packages `tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng`, which are used to find which way is up. Without them sideways photos are refused and upside-down ones go unnoticed.
 
 All companies, people and tax IDs in `samples/` are fictional.

@@ -303,13 +303,14 @@ class DemoReader:
 
 
 def make_reader(settings: Settings, on_usage: Callable[[int, int], None] | None = None) -> Reader:
-    """Groq, если задан его ключ, иначе Claude, без ключей — демо."""
+    """Очередь Gemini, Groq, Z.ai по заданным ключам, иначе Claude, без ключей — демо."""
     if settings.demo:
         return DemoReader()
-    if groq_key := settings.groq_api_key.get_secret_value():
-        from faktura.groq import GroqReader
+    from faktura.chat import ChatReader, make_steps
 
-        return GroqReader(groq_key, settings.groq_model, settings.groq_vision_model, on_usage)
+    text, photo = make_steps(settings)
+    if text:
+        return ChatReader(text, photo, on_usage)
     from anthropic import AsyncAnthropic
 
     client = AsyncAnthropic(

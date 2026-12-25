@@ -1,0 +1,362 @@
+"""Модели без сети: настоящий aiohttp-клиент против локального сервера."""
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from PIL import Image
+from reportlab.pdfgen import canvas
+
+from faktura import chat
+from faktura.chat import ChatReader, Step, bind_printed, build_content, make_steps
+from faktura.config import SAMPLES_DIR, Settings
+from faktura.edits import apply_edit
+from faktura.extract import RawDoc, _is_picture, make_reader
+from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
+from faktura.texts import card
+
+PARTY = {"name": "ООО", "inn": "0012045782"}
+RAW = {
+    "is_invoice": True, "number": "7", "date": "2026-12-23", "seller": PARTY, "buyer": PARTY,
+    "currency": "RUB", "lines": [], "total_net": None, "total_vat": None, "total_gross": "5.50",
+}  # fmt: skip
+PDF = (SAMPLES_DIR / "files/11_bad_total.pdf").read_bytes()
+PHOTO = (SAMPLES_DIR / "files/08_photo_rf.jpg").read_bytes()
+
+
+def ok(raw=RAW, finish="stop"):
+    text = raw if isinstance(raw, str) else json.dumps(raw)
+    return 200, {
+        "choices": [{"message": {"content": text}, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+    }
+
+
+@pytest.fixture
+async def api():
+    """api(ответ, ответ...) -> (reader, список полученных запросов)."""
+    servers = []
+
+    async def start(*answers, usage=None, steps=None):
+        got, queue = [], list(answers)
+
+        async def handle(request):
+            got.append((request.headers["Authorization"], await request.json()))
+            status, body, *wait = queue.pop(0)
+            headers = {"retry-after": wait[0] if wait else "0"}
+            return web.json_response(body, status=status, headers=headers)
+
+        app = web.Application(client_max_size=50_000_000)
+        app.router.add_post("/", handle)
+        server = TestServer(app)
+        await server.start_server()
+        servers.append(server)
+        url = str(server.make_url("/"))
+        text, photo = steps or ([("groq", "text-m")], [("groq", "eye-m")])
+        text, photo = ([Step(who, model, "k", url) for who, model in q] for q in (text, photo))
+        return ChatReader(text, photo, usage), got
+
+    yield start
+    for server in servers:
+        await server.close()
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    async def instant(_):
+        pass
+
+    monkeypatch.setattr(chat.asyncio, "sleep", instant)
+
+
+async def test_pdf_goes_to_text_model_with_strict_schema(api):
+    used = []
+    reader, got = await api(ok(), usage=lambda a, b: used.append((a, b)))
+    invoice = await reader.extract(PDF, "application/pdf")
+    assert "Прочитано с фото" not in card(invoice, [], None, demo=False)
+    assert str(invoice.total_gross) == "5.50" and used == [(10, 3)]
+    auth, body = got[0]
+    schema = body["response_format"]["json_schema"]
+    assert auth == "Bearer k" and body["model"] == "text-m" and schema["strict"]
+    for part in (schema["schema"], *schema["schema"]["$defs"].values()):
+        assert part["additionalProperties"] is False
+        assert set(part["required"]) == set(part["properties"])
+    system, user = body["messages"]
+    assert "1 | Стеллаж металлический | шт | 5 | 4 890,00 | 22 %" in user["content"]
+    assert "Стеллаж" not in system["content"]
+
+
+async def test_photo_goes_to_vision_model(api):
+    reader, got = await api(ok())
+    invoice = await reader.extract(PHOTO, "image/jpeg")
+    assert invoice.from_image and "from_image" not in invoice.model_dump_json()
+    edited = apply_edit(invoice, "number", "8")
+    assert "Прочитано с фото" in card(edited, [], None, demo=False)
+    body = got[0][1]
+    assert body["model"] == "eye-m"
+    assert body["messages"][1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg")
+
+
+def scan(pages):
+    out, picture = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (60, 80), "white").save(picture, "PNG")
+    from reportlab.lib.utils import ImageReader
+
+    pdf = canvas.Canvas(out)
+    for _ in range(pages):
+        pdf.drawImage(ImageReader(picture), 0, 0)
+        pdf.showPage()
+    pdf.save()
+    return out.getvalue()
+
+
+def test_scanned_pdf_becomes_pictures():
+    assert len(build_content(scan(2), "")) == 2
+    with pytest.raises(Unreadable, match="скан на 4"):
+        build_content(scan(4), "")
+
+
+async def test_busy_is_retried_then_works(api):
+    reader, got = await api((429, {}), (503, {}), ok())
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 3
+
+
+@pytest.mark.parametrize(
+    ("answers", "error"),
+    [
+        ([(429, {})] * 51, ServiceDown),  # 75 с ожидания по 1,5 с
+        ([(401, {"error": {"code": "invalid_api_key"}})], ServiceDown),
+        ([(413, {"error": {"code": "x"}})], Unreadable),
+        ([ok("не json"), ok("{}")], ServiceDown),
+        ([(400, {"error": {"code": "json_validate_failed"}})] * 2, ServiceDown),
+        ([ok(finish="length")], Unreadable),
+        ([ok({**RAW, "is_invoice": False})], NotInvoice),
+        ([(200, {"choices": []})] * 2, ServiceDown),
+    ],
+)
+async def test_errors(api, answers, error, caplog):
+    reader, got = await api(*answers)
+    with pytest.raises(error):
+        await reader.extract(PDF, "")
+    assert len(got) == len(answers) and "Стеллаж" not in caplog.text
+
+
+async def test_bad_answer_is_asked_again(api):
+    reader, _ = await api(ok("{"), ok())
+    assert (await reader.extract(PDF, "")).number == "7"
+
+
+async def test_no_network():
+    with pytest.raises(ServiceDown):
+        await ChatReader([Step("groq", "a", "k", "http://127.0.0.1:9/")], []).extract(PDF, "")
+
+
+def models(**keys):
+    text, photo = make_steps(Settings(_env_file=None, **keys))
+    return [s.model for s in text], [s.model for s in photo]
+
+
+def test_queue_order_and_models_without_sight(monkeypatch):
+    for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "ZAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    gemini = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"]
+    text, photo = models(ZAI_API_KEY="z", GROQ_API_KEY="q", GEMINI_API_KEY="g")
+    assert text == [*gemini, "openai/gpt-oss-120b", "glm-4.7-flash", "glm-4.5-flash"]
+    assert photo == [*gemini, "qwen/qwen3.8-27b", "glm-4.6v-flash"]
+    assert models(GROQ_API_KEY="q") == (["openai/gpt-oss-120b"], ["qwen/qwen3.8-27b"])
+    settings = Settings(_env_file=None, ZAI_API_KEY="z", ANTHROPIC_API_KEY="k2")
+    assert isinstance(make_reader(settings), ChatReader) and not settings.demo
+    assert "secret" not in repr(Step("zai", "m", "secret"))
+
+
+QUEUE = [("gemini", "g1"), ("groq", "q1"), ("zai", "z1")]
+GEMINI_DAY = 429, [{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+    {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}, {"retryDelay": "34s"},
+]}}]  # fmt: skip
+
+
+def asked(got):
+    return [body["model"] for _, body in got]
+
+
+@pytest.mark.parametrize(
+    "refusal", [GEMINI_DAY, (429, {}), (503, {}), (401, {}), (404, {}), (400, {}), (413, {})]
+)
+async def test_next_model_reads_when_one_refuses(api, refusal):
+    many = [refusal] * (2 if refusal[0] == 400 else 1)
+    reader, got = await api(*many, ok(), steps=(QUEUE, QUEUE))
+    assert (await reader.extract(PDF, "")).number == "7"
+    assert asked(got) == ["g1"] * len(many) + ["q1"]
+
+
+async def test_exhausted_model_is_skipped_for_the_next_document(api):
+    reader, got = await api(GEMINI_DAY, ok(), ok(), steps=(QUEUE, QUEUE))
+    await reader.extract(PDF, "")
+    await reader.extract(PHOTO, "image/jpeg")
+    assert asked(got) == ["g1", "q1", "q1"]
+
+
+async def test_all_limits_reached(api):
+    broke = 429, {"error": {"code": "1113", "message": "Insufficient balance or no resource"}}
+    reader, got = await api(GEMINI_DAY, limit(DAILY), broke, steps=(QUEUE, QUEUE))
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(PHOTO, "image/jpeg")
+    assert error.value.daily and error.value.photo and len(got) == 3
+    with pytest.raises(LimitReached):
+        await reader.extract(PDF, "")
+    assert len(got) == 3  # все на паузе: лишних запросов нет
+
+
+async def test_fenced_json_and_provider_fields(api):
+    fenced = ok("```json\n" + json.dumps(RAW) + "\n```")
+    reader, got = await api((401, {}), (401, {}), fenced, steps=(QUEUE, QUEUE))
+    assert (await reader.extract(PDF, "")).number == "7"
+    gemini, groq, zai = (body for _, body in got)
+    assert gemini["reasoning_effort"] == "low" and "temperature" not in gemini
+    assert groq["response_format"]["type"] == "json_schema"
+    assert zai["thinking"] == {"type": "disabled"} and "response_format" not in zai
+
+
+def test_stamp_does_not_mix_with_rows():
+    text = build_content((SAMPLES_DIR / "files/10_multipage_rf.pdf").read_bytes(), "")
+    numbers = [line.split(" | ")[0] for line in text.splitlines() if line.count(" | ") == 7]
+    assert [n for n in numbers if n.isdigit()] == [str(n) for n in range(1, 35)]
+    assert "15 | Затирка для швов серая | кг | 24,600 | 168,00 | 22 % | 909,22 | 5 042,02" in text
+    assert "Всего к оплате, RUB: | 546 181,87" in text
+
+
+def test_scan_is_marked_as_picture():
+    assert _is_picture(PHOTO) and _is_picture(scan(1)) and not _is_picture(PDF)
+
+
+def limit(message="Rate limit reached on tokens per minute (TPM): Limit 8000", wait="600"):
+    return 429, {"error": {"message": message, "code": "rate_limit_exceeded"}}, wait
+
+
+DAILY = "Rate limit reached for model `m` on tokens per day (TPD): Limit 200000, Used 199900"
+
+
+@pytest.mark.parametrize(("data", "mime", "photo"), [
+    (PDF, "application/pdf", False), (PHOTO, "image/jpeg", True),
+])  # fmt: skip
+async def test_daily_limit_is_told_apart(api, data, mime, photo, caplog):
+    reader, got = await api(limit(DAILY))
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(data, mime)
+    assert (error.value.daily, error.value.photo) == (True, photo)
+    assert len(got) == 1  # сутки не ждём
+    assert "Used" not in caplog.text
+
+
+async def test_minute_limit_is_not_called_daily(api):
+    reader, _ = await api(*[limit(wait="0")] * 51)
+    with pytest.raises(LimitReached) as error:
+        await reader.extract(PDF, "application/pdf")
+    assert not error.value.daily
+
+
+async def test_overload_is_not_a_limit(api):
+    reader, _ = await api(*[(503, {})] * 51)
+    with pytest.raises(ServiceDown) as error:
+        await reader.extract(PDF, "application/pdf")
+    assert not isinstance(error.value, LimitReached)
+
+
+def test_service_line_shows_only_name_and_sum():
+    line = {"name": "Консультация", "total": "12000"}
+    invoice = Invoice(lines=[line, {**line, "qty": "2"}, {**line, "vat_rate": "20", "vat": "2000"}])
+    text = card(invoice, [], None, False)
+    assert "1. Консультация: 12\u00a0000,00\n" in text
+    assert "2. Консультация: 2 ед. × не указано, всего" in text  # количество напечатано: видно
+    assert "3. Консультация: 12\u00a0000,00\n" in text
+
+
+def raw_doc(**kw):
+    line = {"name": "Лом", "unit": "т", "qty": "1", "price": "5", "vat_rate": None, "vat": None}
+    return RawDoc.model_validate({**RAW, "lines": [{**line, "total": None}], **kw})
+
+
+UPD = """ИНН/КПП продавца: | 3600000000/360000000 | ИНН/КПП покупателя: | 3664063243/366201001
+[А] | [1] | [2а] | [5] | [9]
+[1] 1 | [2а] т | [5] 535 808,00 | [8] --- | [9] ---
+[1] Всего к оплате (9) | [5] 535 808,00 | [7] Х | [9] ---"""
+
+
+def test_inn_and_dashed_total_come_from_the_page():
+    fixed = bind_printed(raw_doc(total_gross=None), UPD)
+    assert (fixed.seller.inn, fixed.buyer.inn) == ("3600000000", "3664063243")
+    assert fixed.total_gross == fixed.lines[0].total == "535808.00"
+    printed = bind_printed(raw_doc(total_gross="7"), UPD.replace("[9] ---", "[9] 642 969,60"))
+    assert printed.total_gross == "7" and printed.lines[0].total is None
+
+
+def test_torg_inn_and_doubtful_labels():
+    torg = """Поставщик | ООО "Абрис", ИНН 6729017878, р/с 1 в банке, ИНН 7707083893
+Плательщик | ООО "Б", ИНН 3664063243"""
+    fixed = bind_printed(raw_doc(), torg)
+    assert (fixed.seller.inn, fixed.buyer.inn) == ("6729017878", "3664063243")
+    two = "ИНН продавца 3600000000\nИНН продавца 6729017878"
+    assert bind_printed(raw_doc(), two).seller.inn == PARTY["inn"]
+
+
+LOCAL = Path(__file__).parent / "pdf_local"  # чужие документы, в репозиторий не входят
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("upd_703", ["3600000000", "3664063243", "535808.00", "ВОРОНЕЖ-ВТОРМЕТ"]),
+        ("upd_22_moysklad", ["7708123886", "7708129850", "Камнерезный станок DIAM SK-800 |"]),
+        ("torg12_altpack", ["5029202226", "5029096223", "Поставщик | Общество с огр"]),
+        ("torg12_abris", ["6729017878", 'Поставщик | ООО "Абрис"']),
+    ],
+)
+def test_real_documents(name, expected):
+    path = LOCAL / f"{name}.pdf"
+    if not path.exists():
+        pytest.skip("нет файла")
+    text = build_content(path.read_bytes(), "application/pdf")
+    fixed = bind_printed(raw_doc(total_gross=None), text)
+    seen = f"{fixed.seller.inn} {fixed.buyer.inn} {fixed.total_gross} {fixed.lines[0].total} {text}"
+    assert fixed.seller.inn == expected[0]
+    assert all(part in seen for part in expected)
+
+
+@pytest.mark.parametrize(
+    ("row", "read", "result"),
+    [
+        ("[1] 1 | [2] Форма прямоуг.145х120", "Форма прямоугольная 145х120", "Форма прямоуг.145х120"),  # noqa: E501
+        ("[1] 1 | [1а] Станок SK-800 | [2] 796", "Станок SK800", "Станок SK-800"),
+        ("[1] 1 | [2] Форма алюминиевая", "Форма алюминиевая 145х120", "Форма алюминиевая 145х120"),
+        ("[1] 1 | [2] Болт", "Гайка", "Гайка"),
+        ("[1] Лом чёрный | [2] 168", "Лом черный", "Лом черный"),
+    ],
+)
+def test_item_name_is_taken_as_printed(row, read, result):
+    raw = raw_doc()
+    raw.lines[0].name = read
+    assert bind_printed(raw, row).lines[0].name == result
+
+
+def test_roubles_on_the_page_fill_the_currency():
+    assert bind_printed(raw_doc(currency=None), "Цена, руб. коп.").currency == "RUB"
+    assert bind_printed(raw_doc(currency=None), "Белорусский рубль").currency is None
+    assert bind_printed(raw_doc(currency="KGS"), "рублей").currency == "KGS"
+
+
+PDFS = sorted((SAMPLES_DIR / "files").glob("*.pdf"))
+
+
+@pytest.mark.parametrize("path", PDFS, ids=lambda p: p.stem)
+def test_binding_does_not_spoil_correct_answers(path):
+    items = json.loads((SAMPLES_DIR / "manifest.json").read_text("utf-8"))
+    expected = next(i["expected"] for i in items if i["file"].endswith(path.name))
+    if expected is None:
+        return
+    right = json.loads((SAMPLES_DIR / expected).read_text("utf-8"))
+    raw = RawDoc.model_validate({"is_invoice": True, **right})
+    text = build_content(path.read_bytes(), "application/pdf")
+    assert bind_printed(raw, text) == raw

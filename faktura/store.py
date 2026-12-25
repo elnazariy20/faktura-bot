@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Collection
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -95,12 +96,12 @@ class Store:
             ).fetchone()
         return 0 if row is None else row[0]
 
-    def count_today_all(self) -> int:
+    def count_today_all(self, exclude: Collection[int] = ()) -> int:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(SUM(count), 0) FROM usage WHERE day = ?", (_today().isoformat(),)
-            ).fetchone()
-        return int(row[0])
+            rows = self._conn.execute(
+                "SELECT user_id, count FROM usage WHERE day = ?", (_today().isoformat(),)
+            ).fetchall()
+        return sum(count for user_id, count in rows if user_id not in exclude)
 
     def add_usage(self, user_id: int) -> date:
         """Возвращает день, на который записана попытка: он нужен для возврата."""

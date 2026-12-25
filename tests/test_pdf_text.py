@@ -8,7 +8,7 @@ import pytest
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from faktura.groq import build_content
+from faktura.chat import build_content
 from faktura.pdf_text import _Border, _Char, _lines, page_lines
 
 COLUMNS = [40, 60, 200, 240, 280, 330, 400, 480]
@@ -213,3 +213,45 @@ def test_legal_form_next_to_its_label_is_not_torn_off(borders):
     chars = typed((90, 476, "Продавец:"), (250, 476, FORM), (250, 467, '"Завод"'))
     first = _lines(chars, borders, [])[0]
     assert first.startswith(f"Продавец: | {FORM}")
+
+
+def test_torg_party_label_next_to_the_lower_line():
+    chars = typed(
+        (90, 520, 'ООО "Абрис", ИНН 6729017878, адрес:'), (450, 520, "Форма по ОКУД"),
+        (40, 511, "Поставщик"), (90, 511, "г. Смоленск, р/с 1 в банке"), (450, 511, "по ОКПО"),
+        (90, 502, "организация, адрес, телефон"),
+        (90, 480, 'ООО "Б", ИНН 3664063243'),
+        (40, 471, "Плательщик"), (90, 471, "г. Орёл"),
+        (90, 462, "организация, адрес, телефон"),
+    )  # fmt: skip
+    lines = _lines(chars, [], [])
+    expected = 'Поставщик | ООО "Абрис", ИНН 6729017878, адрес: г. Смоленск, р/с 1 в банке'
+    assert f"{expected} | по ОКПО" in lines and "Форма по ОКУД" in lines
+    assert 'Плательщик | ООО "Б", ИНН 3664063243 г. Орёл' in lines
+
+
+def test_inn_below_its_label_goes_to_the_right_party():
+    chars = typed(
+        (90, 440, "ИНН/КПП продавца:"), (470, 440, "ИНН/КПП покупателя:"),
+        (570, 440, "3664063243/366201001"), (210, 431, "3600000000/360000000"),
+    )  # fmt: skip
+    assert _lines(chars, [], []) == [
+        "ИНН/КПП продавца: | 3600000000/360000000 | ИНН/КПП покупателя: | 3664063243/366201001"
+    ]
+
+
+def test_wrapped_name_beside_nested_rows():
+    # УПД с прослеживаемостью: линии делят только правые колонки.
+    edges = (40, 60, 200, 260, 330, 400)
+    borders = [_Border(x, 460, 500) for x in edges]
+    horizontal = [(500, 40, 400), (480, 330, 400), (460, 40, 400)]
+    chars = typed(
+        (62, 488, "Камнерезный"), (340, 486, "50"),
+        (45, 478, "1"), (62, 478, "станок SK\xad"), (210, 478, "200"), (270, 478, "7,00"),
+        (62, 468, "800"), (340, 466, "70"),
+    )  # fmt: skip
+    assert _lines(chars, borders, horizontal) == [
+        "1 | Камнерезный станок SK-800 | 200 | 7,00 | _",
+        "_ | _ | _ | _ | 50",
+        "_ | _ | _ | _ | 70",
+    ]

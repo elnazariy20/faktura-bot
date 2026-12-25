@@ -303,3 +303,13 @@ async def test_service_limit_does_not_spend_user_limit(tmp_path, error, expected
     client.reader.result = GOOD
     await client.file()
     assert client.store.count_today(1) == 1
+
+
+async def test_personal_limit_is_apart_from_the_common_one(tmp_path):
+    client = Client(tmp_path, daily_limit=1, total_daily_limit=2, user_limits="7:4, 8:1")
+    for _ in range(5):
+        await client.file(user=7)
+    assert client.store.count_today(7) == 4
+    for user in (1, 1, 2, 3):
+        await client.file(user=user)
+    assert [client.store.count_today(user) for user in (1, 2, 3)] == [1, 1, 0]

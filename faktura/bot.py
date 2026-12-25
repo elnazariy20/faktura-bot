@@ -232,10 +232,13 @@ class FakturaBot:
         self.waiting.pop(user_id, None)
         async with self.user_locks[user_id]:  # альбом из нескольких файлов идёт по очереди
             if not self.settings.demo:
-                if self.store.count_today(user_id) >= self.settings.daily_limit:
-                    await message.answer(texts.LIMIT.format(limit=self.settings.daily_limit))
+                personal = self.settings.user_limits
+                limit = personal.get(user_id, self.settings.daily_limit)
+                if self.store.count_today(user_id) >= limit:
+                    await message.answer(texts.LIMIT.format(limit=limit))
                     return
-                if self.store.count_today_all() >= self.settings.total_daily_limit:
+                total = self.store.count_today_all(exclude=personal)
+                if user_id not in personal and total >= self.settings.total_daily_limit:
                     await message.answer(texts.LIMIT_ALL)
                     return
                 day = self.store.add_usage(user_id)

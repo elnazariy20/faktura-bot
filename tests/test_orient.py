@@ -9,9 +9,9 @@ import pytest
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from faktura import orient
+from faktura.chat import build_content
 from faktura.config import SAMPLES_DIR
 from faktura.extract import prepare
-from faktura.groq import build_content
 from faktura.models import ServiceDown, Unreadable
 
 PHOTOS = ["07_photo_uz", "08_photo_rf", "09_photo_kg"]
@@ -76,7 +76,7 @@ def test_scanned_pdf_page(turned, monkeypatch):
     out = io.BytesIO()
     source.rotate(turned, expand=True).save(out, "PDF", resolution=144)
     seen = []
-    monkeypatch.setattr("faktura.groq._image_part", lambda data: seen.append(data) or {})
+    monkeypatch.setattr("faktura.chat._image_part", lambda data: seen.append(data) or {})
     build_content(out.getvalue(), "application/pdf")
     result = Image.open(io.BytesIO(seen[0])).resize(source.size)
     assert same(result, source)

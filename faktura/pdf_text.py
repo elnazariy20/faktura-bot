@@ -32,6 +32,11 @@ _LEGAL_FORM = re.compile(
     r"|((непубличное|публичное|закрытое|открытое) )?акционерное общество|[пнзо]?ао|ооо",
     re.IGNORECASE,
 )
+_TORG_LABEL = re.compile(r"(Грузополучатель|Поставщик|Плательщик):?")
+_TORG_CAPTION = "организация, адрес"  # подпись под каждой стороной в ТОРГ-12
+_TORG_OTHER = re.compile(r"организация|структурное|Вид деят|Форма по|по ОК|\d+$")
+_INN_LABEL = re.compile(r"ИНН(/КПП)? (продавца|покупателя):?")
+_INN_VALUE = re.compile(r"\d{10}(\d\d)?( ?/ ?\d{9})?\b")
 _QUOTES = "\"«“„'"
 _MIN_LINE = 4.0  # короче — штрих буквы или значка
 _SAME_LINE = 3.0  # двойная граница и соседние прямоугольники дают почти одинаковые линии
@@ -58,6 +63,12 @@ class _Cell(NamedTuple):
 
 
 Point = tuple[float, float]
+_Row = tuple[list[_Char], list[_Cell]]
+_Line = tuple[float, float, float]  # горизонтальная: y, левый край, правый край
+
+
+def _middle(row: list[_Char]) -> float:
+    return (row[0].bottom + row[0].top) / 2
 
 
 def _turn(point: Point, angle: int) -> Point:
@@ -179,6 +190,80 @@ def _join_legal_forms(rows: list[list[_Char]]) -> list[list[_Char]]:
     return [row for row in rows if row]
 
 
+def _join_torg_parties(rows: list[list[_Char]]) -> list[list[_Char]]:
+    """ТОРГ-12: реквизиты стороны занимают 2–3 строки, а «Поставщик» стоит у нижней.
+
+    Без этого рядом с подписью оказывается банк, а название — строкой выше, без подписи.
+    """
+    for i, row in enumerate(rows):
+        label = _TORG_LABEL.match(_join(row, " "))
+        below = " ".join(_join(line, " ") for line in rows[i + 1 : i + 3])
+        size = len(label[0]) if label else 0
+        if not size or len(row) <= size or _TORG_CAPTION not in below:
+            continue
+        value = row[size]
+        edge = next((p[0].left for p in _pieces(row) if _TORG_OTHER.match(_join(p, " "))), math.inf)
+        inside = [char for char in row[size:] if char.left < edge]
+        if not inside:
+            continue
+        height, lower = value.top - value.bottom, row
+        above: list[str] = []
+        for upper in reversed(rows[max(0, i - 3) : i]):
+            pieces = [p for p in _pieces(upper) if p[0].left < edge and p[-1].right > value.left]
+            if (
+                not pieces
+                or _TORG_OTHER.match(_join(pieces[0], " "))
+                or _TORG_LABEL.match(_join(upper, " "))
+                or upper[0].bottom - lower[0].top > height
+            ):
+                break
+            pieces = [p for p in pieces if not _TORG_OTHER.match(_join(p, " "))]
+            above.insert(0, " ".join(_join(p, " ") for p in pieces))
+            taken = {id(char) for piece in pieces for char in piece}
+            upper[:] = [char for char in upper if id(char) not in taken]
+            if not upper:  # строка опустела, но для расстояния до следующей нужна
+                lower = pieces[0]
+            else:
+                lower = [*pieces[0], *upper]
+        if above:
+            row[size] = value._replace(text=f" | {' '.join(above)} {value.text}")
+    return [row for row in rows if row]
+
+
+def _join_inn(rows: list[list[_Char]]) -> list[list[_Char]]:
+    """Номер, напечатанный строкой ниже подписи «ИНН/КПП продавца», ставится рядом с ней.
+
+    Подписи продавца и покупателя стоят в одной строке, и без этого номера путаются.
+    """
+    for i, row in enumerate(rows):
+        pieces = _pieces(row) if row else []  # строку мог забрать номер выше
+        labels = [p for p in pieces if _INN_LABEL.match(_join(p, " "))]
+        for label in labels:
+            left = label[0].left
+            right = min((p[0].left for p in labels if p[0].left > left), default=math.inf)
+            same = [_join(p, " ") for p in pieces if left <= p[0].left < right]
+            if any(re.search(r"\d{10}", text) for text in same):
+                continue
+            height = label[0].top - label[0].bottom
+            for under in rows[i + 1 : i + 3]:
+                if not under or label[0].bottom - under[0].top > 2 * height:
+                    break
+                found = next(
+                    (
+                        p
+                        for p in _pieces(under)
+                        if left <= p[0].left < right and _INN_VALUE.match(_join(p, " "))
+                    ),
+                    None,
+                )
+                if found:
+                    last = row.index(label[-1])
+                    row[last] = row[last]._replace(text=f"{label[-1].text} | {_join(found, ' ')}")
+                    under[:] = [char for char in under if char not in found]
+                    break
+    return [row for row in rows if row]
+
+
 def _row_cells(row: list[_Char], borders: list[_Border]) -> list[_Cell]:
     """Ячейки строки таблицы. Пустой список = строка не в таблице."""
     middle = (row[0].bottom + row[0].top) / 2
@@ -212,11 +297,65 @@ def _merge(first: list[_Cell], second: list[_Cell]) -> list[_Cell]:
         return []  # два числа в одной колонке — это две строки
     result = []
     for a, b in pairs:
-        if a.text.endswith(_SOFT_HYPHEN):
-            text = a.text[:-1] + b.text
-        else:
-            text = f"{a.text} {b.text}".strip()
-        result.append(_Cell(a.left, a.right, text))
+        result.append(_Cell(a.left, a.right, _glue(a.text, b.text)))
+    return result
+
+
+def _glue(first: str, second: str) -> str:
+    if not second or not first.endswith(_SOFT_HYPHEN):
+        return f"{first} {second}".strip()
+    # «това-ров» склеивается, а в «SK-800» дефис настоящий: PDFium их не различает.
+    word = first[:-1]
+    hyphen = "" if word[-1:].islower() and second.lstrip()[:1].islower() else "-"
+    return word + hyphen + second
+
+
+def _same_columns(first: list[_Cell], second: list[_Cell]) -> bool:
+    """Линия колонки бывает из кусков, поэтому края совпадают не до сотых."""
+    return len(first) == len(second) and all(
+        a == b or abs(a - b) < _SAME_LINE
+        for one, two in zip(first, second, strict=True)
+        for a, b in zip(one[:2], two[:2], strict=True)
+    )
+
+
+def _join_spanned(group: list[_Row], horizontal: list[_Line]) -> list[_Row]:
+    """Строка таблицы, у которой справа вложенные строки (прослеживаемость в УПД).
+
+    Линии делят только правые колонки. Значит, остальные ячейки этих строк — одна высокая
+    ячейка с переносами, и её куски собираются в главной строке.
+    """
+    columns = [cell[:2] for cell in group[0][1]]
+    if (
+        len(group) < 2
+        or not group[0][1]
+        or not all(_same_columns(group[0][1], cells) for _, cells in group)
+    ):
+        return _join_wrapped(group)
+    top, bottom = (_middle(group[k][0]) for k in (0, -1))
+    inner = [(left, right) for y, left, right in horizontal if bottom < y < top]
+    whole = [
+        k
+        for k, (left, right) in enumerate(columns)
+        if math.isfinite(left + right) and not any(a < (left + right) / 2 < b for a, b in inner)
+    ]
+    if not inner or not whole:
+        return _join_wrapped(group)
+    numbers = [sum(bool(_NUMBER.fullmatch(cells[k].text)) for k in whole) for _, cells in group]
+    main = numbers.index(max(numbers))
+    if numbers[main] < 2 or sum(count * 2 > numbers[main] for count in numbers) > 1:
+        return _join_wrapped(group)  # главных строк несколько: чьё продолжение, неизвестно
+    merged = list(group[main][1])
+    for k in whole:
+        text = ""
+        for _, cells in group:
+            text = _glue(text, cells[k].text) if cells[k].text else text
+        merged[k] = merged[k]._replace(text=text)
+    result = [(group[main][0], merged)]
+    for n, (row, cells) in enumerate(group):
+        rest = [c._replace(text="") if k in whole else c for k, c in enumerate(cells)]
+        if n != main and any(cell.text for cell in rest):
+            result.append((row, rest))
     return result
 
 
@@ -239,9 +378,7 @@ def _numbered(cells: list[_Cell], numbers: list[_Cell]) -> str:
     return " | ".join(result)
 
 
-def _join_wrapped(
-    group: list[tuple[list[_Char], list[_Cell]]],
-) -> list[tuple[list[_Char], list[_Cell]]]:
+def _join_wrapped(group: list[_Row]) -> list[_Row]:
     """Склеивает длинное название, занявшее несколько строк, с его строкой таблицы.
 
     Если строк с числами несколько, линий между строками таблицы нет: чьё это продолжение,
@@ -273,7 +410,7 @@ def _lines(
             rows.append([char])
     for row in rows:
         row.sort()
-    rows = _join_legal_forms(rows)
+    rows = _join_inn(_join_torg_parties(_join_legal_forms(rows)))
     # Группа — строки текста между двумя горизонтальными линиями таблицы.
     groups: list[list[tuple[list[_Char], list[_Cell]]]] = []
     above = 0.0
@@ -292,7 +429,7 @@ def _lines(
         else:
             groups.append([(row, cells)])
         above = middle
-    table = [item for group in groups for item in _join_wrapped(group)]
+    table = [item for group in groups for item in _join_spanned(group, horizontal)]
 
     lines = []
     numbers: list[_Cell] = []
@@ -306,7 +443,7 @@ def _lines(
             lines.append(_numbered(cells, numbers))
         else:
             lines.append(" | ".join(cell.text or EMPTY for cell in cells))
-    return [line.replace(_SOFT_HYPHEN, "") for line in lines]
+    return [re.sub(r"\s+\|(\s+\|)*\s+", " | ", line.replace(_SOFT_HYPHEN, "")) for line in lines]
 
 
 def page_lines(page: Any) -> str:

@@ -12,3 +12,6 @@ data/
 ORKESTR_HOLAT.md
 docs/reja.md
 docs/tushuntirish.md
+
+# Чужие документы для тестов: в открытый репозиторий не входят
+tests/pdf_local/

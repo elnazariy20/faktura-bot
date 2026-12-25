@@ -17,6 +17,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from faktura.chat import make_steps
 from faktura.config import SAMPLES_DIR, Settings
 from faktura.extract import make_reader
 from faktura.models import Invoice, NotInvoice
@@ -119,15 +120,16 @@ async def main() -> None:
     args = parser.parse_args()
     settings = Settings()
     model = settings.model
-    if settings.groq_api_key.get_secret_value():
-        model = f"{settings.groq_model} + {settings.groq_vision_model}"
+    text, photo = make_steps(settings)
+    if text:  # очередь: каждый документ читает первая свободная модель
+        model = ", ".join(dict.fromkeys(step.model for step in text + photo))
     items = json.loads((SAMPLES_DIR / "manifest.json").read_text("utf-8"))
     if settings.demo:
-        raise SystemExit("Нужен GROQ_API_KEY или ANTHROPIC_API_KEY в .env")
+        raise SystemExit("Нужен хотя бы один ключ модели в .env")
     if not args.yes:
         raise SystemExit(f"Будет {len(items)} платных запросов к {model}. Добавьте --yes.")
 
-    # Лимит токенов в минуту у Groq свой для каждой модели: PDF и фото идут двумя
+    # Лимит токенов в минуту свой у каждой модели: PDF и фото идут двумя
     # очередями, внутри очереди по одному.
     async def queue(part: list[dict[str, Any]]) -> list[Result]:
         return [await check(settings, item) for item in part]
