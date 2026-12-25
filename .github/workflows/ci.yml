@@ -13,6 +13,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      - run: sudo apt-get update -q && sudo apt-get install -y -q tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: mypy
@@ -23,3 +24,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t faktura-bot .
+      - run: docker run --rm faktura-bot tesseract --list-langs | grep -x rus

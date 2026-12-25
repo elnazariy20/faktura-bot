@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from faktura.extract import MIN_TEXT, PDF_LOCK, SYSTEM_PROMPT, RawDoc, prepare, to_invoice
 from faktura.models import Invoice, ServiceDown, Unreadable
+from faktura.orient import upright
 from faktura.pdf_text import page_lines
 
 log = logging.getLogger(__name__)
@@ -62,17 +63,20 @@ def build_content(data: bytes, mime: str) -> str | list[dict[str, Any]]:
                     f"Это скан на {len(pages)} страниц, а можно не больше {MAX_SCAN_PAGES}. "
                     "Разделите файл на части."
                 )
-            parts = []
+            scans = []
             for page in document:
                 scale = min(2.5, 2000 / max(page.get_size()))
-                out = io.BytesIO()
-                page.render(scale=scale).to_pil().convert("RGB").save(out, "JPEG", quality=88)
-                parts.append(_image_part(out.getvalue()))
-            return parts
+                scans.append(page.render(scale=scale).to_pil().convert("RGB"))
         except pdfium.PdfiumError as exc:
             raise Unreadable("PDF не читается. Сохраните его заново и пришлите ещё раз.") from exc
         finally:
             document.close()
+    parts = []
+    for scan in upright(scans):
+        out = io.BytesIO()
+        scan.save(out, "JPEG", quality=88)
+        parts.append(_image_part(out.getvalue()))
+    return parts
 
 
 class GroqReader:

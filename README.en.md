@@ -45,7 +45,7 @@ On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly
 - Documents are sent to Groq or the Claude API. Agree this with the client before using real ones.
 - Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
 - Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
-- Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Rotate sideways scans first.
-- The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service).
+- Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Sideways and upside-down photos are turned upright before reading; if the bot cannot tell which way is up, it asks for a straight photo (blurry or handwritten ones may be refused). For scanned PDFs this applies to the Groq reader.
+- The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service); it also needs the packages `tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng`, which are used to find which way is up. Without them sideways photos are refused and upside-down ones go unnoticed.
 
 All companies, people and tax IDs in `samples/` are fictional.

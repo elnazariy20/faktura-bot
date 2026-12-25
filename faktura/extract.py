@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 
 from faktura.config import MAX_FILE_BYTES, MAX_PDF_PAGES, SAMPLES_DIR, Settings
 from faktura.models import Invoice, NotInvoice, ServiceDown, Unreadable
+from faktura.orient import upright
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
@@ -180,7 +181,7 @@ def _to_jpeg(data: bytes) -> bytes:
                 image = image.convert("RGBA")
                 background = Image.new("RGBA", image.size, "white")
                 image = Image.alpha_composite(background, image)
-            image = image.convert("RGB")
+            [image] = upright([image.convert("RGB")])
             out = io.BytesIO()
             image.save(out, "JPEG", quality=90)
     except Unreadable:

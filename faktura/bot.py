@@ -33,6 +33,7 @@ from faktura.edits import HEADER_FIELDS, LINE_FIELDS, apply_edit, field_label
 from faktura.export import to_xlsx, to_xml
 from faktura.extract import Reader, make_reader
 from faktura.models import Invoice, NotInvoice, ServiceDown, Unreadable
+from faktura.orient import tesseract_ready
 from faktura.store import Store
 from faktura.validate import validate
 
@@ -404,6 +405,8 @@ async def run() -> None:
     token = settings.bot_token.get_secret_value()
     if not token:
         raise SystemExit("Не задан FB_BOT_TOKEN. Скопируйте .env.example в .env и впишите токен.")
+    if not settings.demo and not await asyncio.to_thread(tesseract_ready):
+        log.warning("Нет Tesseract с языками rus и eng: повёрнутые фото не исправляются")
     store = Store(settings.db_path)
     bot = Bot(token, default=DefaultBotProperties(parse_mode="HTML"))
     app = FakturaBot(make_reader(settings), store, settings)
