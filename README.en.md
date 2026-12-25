@@ -69,7 +69,7 @@ Measured on 26 Dec 2026 on the 12 documents in `samples/`, Ollama, Tesla T4 card
 | `qwen3.5:9b` | 589 of 601 | 7 GB | 16–27 s, one photo 58 s |
 | `qwen3.8:27b` | 599 of 601 | 20 GB (two cards) | 21–38 s |
 
-The first document after a start waits 2–3 minutes for the model to load. Both models also read 9 third-party PDFs from public sources. `qwen3.8:27b` got every amount and quantity right. `qwen3.5:9b` misread or invented a quantity or price in four of them; since then the bot takes line numbers straight from the form's columns. Expect lower accuracy on real documents.
+The first document after a start waits 2–3 minutes for the model to load. Both models also read 9 third-party PDFs from public sources. Quantities, prices and amounts are right in all nine. At first `qwen3.5:9b` misread or invented a quantity or price in four of them, so the bot now takes line numbers straight from the form's columns. The code was fixed using these files, so this is not an independent test. Expect lower accuracy on real documents.
 
 - While `LOCAL_BASE_URL` is set, Gemini, Groq, Z.ai and Claude are never called, even if their keys are still in `.env`. If the local model is down, the bot says so and sends the document nowhere else. With incomplete settings the bot refuses to start.
 - Start Ollama with `OLLAMA_CONTEXT_LENGTH=16384`; with the default context long documents are silently cut.
