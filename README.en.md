@@ -46,6 +46,6 @@ On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly
 - Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
 - Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
 - Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Rotate sideways scans first.
-- The Dockerfile has not been built yet. A systemd unit is in [deploy/](deploy/faktura-bot.service).
+- The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service).
 
 All companies, people and tax IDs in `samples/` are fictional.
