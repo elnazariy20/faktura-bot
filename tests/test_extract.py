@@ -297,7 +297,9 @@ def opened(data: bytes) -> Image.Image:
     return Image.open(io.BytesIO(out))
 
 
-def test_prepare_exif_rotation():
+def test_prepare_exif_rotation(monkeypatch):
+    # Только метка EXIF: на пятне без текста верх искать нечем.
+    monkeypatch.setattr(extract, "upright", lambda pages: pages)
     exif = Image.Exif()
     exif[0x0112] = 6
     image = Image.new("RGB", (40, 20), "white")
