@@ -125,7 +125,8 @@ def to_invoice(raw: RawDoc) -> Invoice:
         # На скане модель берёт за название подпись соседней строки «ИНН/КПП продавца»
         data[side]["name"] = "" if _is_label(name) else name
     invoice = Invoice.model_validate(data)
-    if invoice == Invoice():
+    # Валюта «руб.» напечатана и в пустом бланке, поэтому одной её мало
+    if invoice == Invoice(currency=invoice.currency):
         raise Unreadable("Документ не удалось разобрать. Пришлите более чёткое фото или PDF.")
     return invoice
 
