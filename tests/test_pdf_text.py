@@ -1,6 +1,7 @@
 """Колонки таблицы в тексте PDF. Повод: реальные бланки УПД и ТОРГ-12 с пустыми ячейками."""
 
 import io
+import re
 import time
 
 import pypdfium2 as pdfium
@@ -9,7 +10,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 from faktura.chat import build_content
-from faktura.pdf_text import _Border, _Char, _lines, page_lines
+from faktura.pdf_text import _Border, _Char, _lines, document_lines, page_lines
 
 COLUMNS = [40, 60, 200, 240, 280, 330, 400, 480]
 CELLS = ["1", "Form 145x120", "", "796", "", "5 600,000", "5,00"]
@@ -282,4 +283,30 @@ def test_wrapped_name_beside_nested_rows():
         "1 | Камнерезный станок SK-800 | 200 | 7,00 | _",
         "_ | _ | _ | _ | 50",
         "_ | _ | _ | _ | 70",
+    ]
+
+
+def test_table_goes_on_without_header_on_the_next_page():
+    """Счёт-фактура на 14 строк: на второй странице нет номеров граф, а числа стоят вразнобой."""
+    graphs = ["1", "1a", "1b", "2", "2a", "3", "4", "5", "7", "8", "9"]
+    item = ["{}", "Name {}", "-", "796", "pcs", "3 200", "18,90", "60 480,00", "22%", "13 305,60"]
+    item.append("73 785,60")
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=(800, 400))
+    for page in range(2):
+        pdf.setFont("Helvetica", 8)
+        rows = [graphs] * (page == 0) + [[c.format(page * 2 + n) for c in item] for n in (1, 2)]
+        pdf.grid([20 + 65 * i for i in range(12)], [350 - 40 * i for i in range(len(rows) + 1)])
+        for i, row in enumerate(rows):
+            for k, text in enumerate(row):
+                shift = 6 if k in (7, 9, 10) and row is not graphs else 0
+                pdf.drawString(24 + 65 * k, 327 - 40 * i + shift, text)
+        pdf.showPage()
+    pdf.save()
+    pages = document_lines(pdfium.PdfDocument(out.getvalue()))
+    found = [line for page in pages for line in page.splitlines() if re.match(r"\[1\] \d", line)]
+    assert found == [
+        f"[1] {n} | [1a] Name {n} | [1b] - | [2] 796 | [2a] pcs | [3] 3 200 | [4] 18,90 | "
+        "[5] 60 480,00 | [7] 22% | [8] 13 305,60 | [9] 73 785,60"
+        for n in (1, 2, 3, 4)
     ]

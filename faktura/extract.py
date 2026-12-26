@@ -97,6 +97,9 @@ class RawDoc(_Raw):
 _DETAILS = re.compile(r",\s+(?=\d{5,6}\b|ИНН\b|г\.\s)")
 
 
+_LABEL = re.compile(r"(?:ИНН|КПП|продав\w*|покупател\w*|[/\s:])+", re.IGNORECASE)
+
+
 def _without_details(name: str) -> str:
     """Название до реквизитов. Запятую внутри кавычек и адрес перед названием не трогаем."""
     for comma in _DETAILS.finditer(name):
@@ -113,7 +116,9 @@ def to_invoice(raw: RawDoc) -> Invoice:
         raise NotInvoice
     data = raw.model_dump(exclude={"is_invoice"})
     for side in ("seller", "buyer"):  # в ТОРГ-12 за названием через запятую идут реквизиты
-        data[side]["name"] = _without_details(data[side]["name"] or "")
+        name = _without_details(data[side]["name"] or "")
+        # На скане модель берёт за название подпись соседней строки «ИНН/КПП продавца»
+        data[side]["name"] = "" if _LABEL.fullmatch(name) else name
     invoice = Invoice.model_validate(data)
     if invoice == Invoice():
         raise Unreadable("Документ не удалось разобрать. Пришлите более чёткое фото или PDF.")

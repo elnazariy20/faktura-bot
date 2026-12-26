@@ -12,6 +12,7 @@ import ctypes
 import math
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from itertools import pairwise
 from typing import Any, NamedTuple
 
@@ -350,6 +351,17 @@ def _same_columns(first: list[_Cell], second: list[_Cell]) -> bool:
     )
 
 
+def _one_row(rows: list[list[_Cell]]) -> bool:
+    """Числа напечатаны на разной высоте, но в каждой колонке только одно: это одна строка.
+
+    Высокая ячейка центрируется отдельно: суммы бывают на уровне первой строки названия.
+    """
+    return all(
+        sum(bool(_NUMBER.fullmatch(cell.text)) for cell in column) < 2
+        for column in zip(*rows, strict=True)
+    )
+
+
 def _join_spanned(group: list[_Row], horizontal: list[_Line]) -> list[_Row]:
     """Строка таблицы, у которой справа вложенные строки (прослеживаемость в УПД).
 
@@ -374,7 +386,10 @@ def _join_spanned(group: list[_Row], horizontal: list[_Line]) -> list[_Row]:
         return _join_wrapped(group)
     numbers = [sum(bool(_NUMBER.fullmatch(cells[k].text)) for k in whole) for _, cells in group]
     main = numbers.index(max(numbers))
-    if numbers[main] < 2 or sum(count * 2 > numbers[main] for count in numbers) > 1:
+    several = sum(count * 2 > numbers[main] for count in numbers) > 1
+    if numbers[main] < 2 or (
+        several and not _one_row([[cells[k] for k in whole] for _, cells in group])
+    ):
         return _join_wrapped(group)  # главных строк несколько: чьё продолжение, неизвестно
     merged = list(group[main][1])
     for k in whole:
@@ -403,6 +418,8 @@ def _numbered(cells: list[_Cell], numbers: list[_Cell]) -> str:
     result = []
     for cell in cells:
         middle = (cell.left + cell.right) / 2
+        if math.isinf(middle):  # у крайней графы нет внешней линии
+            middle = cell.left + 1 if math.isfinite(cell.left) else cell.right - 1
         graph = next((n.text for n in numbers if n.left <= middle < n.right), "")
         if cell.text:
             result.append(f"[{graph}] {cell.text}" if graph else cell.text)
@@ -416,7 +433,14 @@ def _join_wrapped(group: list[_Row]) -> list[_Row]:
     неизвестно, и лучше оставить как есть.
     """
     if sum(sum(bool(_NUMBER.fullmatch(c.text)) for c in cells) > 1 for _, cells in group) > 1:
-        return group
+        rows = [cells for _, cells in group]
+        if not all(_same_columns(rows[0], cells) for cells in rows) or not _one_row(rows):
+            return group
+        whole = list(rows[0])
+        for cells in rows[1:]:
+            pairs = zip(whole, cells, strict=True)
+            whole = [a._replace(text=_glue(a.text, b.text)) if b.text else a for a, b in pairs]
+        return [(group[0][0], whole)]
     result = group[:1]
     for row, cells in group[1:]:
         merged = _merge(result[-1][1], cells)
@@ -427,9 +451,25 @@ def _join_wrapped(group: list[_Row]) -> list[_Row]:
     return result
 
 
-def _lines(
-    chars: list[_Char], borders: list[_Border], horizontal: list[tuple[float, float, float]]
-) -> list[str]:
+def _continues(cells: list[_Cell], numbers: list[_Cell]) -> bool:
+    """На следующей странице та же таблица: у каждой пронумерованной графы те же края."""
+    return all(
+        any(
+            abs(cell.left - n.left) < _SAME_LINE and abs(cell.right - n.right) < _SAME_LINE
+            for cell in cells
+        )
+        for n in numbers
+        if math.isfinite(n.left + n.right)
+    )
+
+
+def _table_lines(
+    chars: list[_Char],
+    borders: list[_Border],
+    horizontal: list[tuple[float, float, float]],
+    before: list[_Cell] | None = None,
+) -> tuple[list[str], list[_Cell]]:
+    """Строки и графы таблицы. before — графы с прошлой страницы: там их номера, здесь уже нет."""
     rows: list[list[_Char]] = []
     for char in sorted(chars, key=lambda c: -(c.bottom + c.top)):
         middle = (char.bottom + char.top) / 2
@@ -472,20 +512,49 @@ def _lines(
             lines.append(" | ".join(f"[{cell.text}]" for cell in found))
         elif numbers:
             lines.append(_numbered(cells, numbers))
+        elif before and _continues(cells, before):
+            numbers = before
+            lines.append(_numbered(cells, numbers))
         else:
             lines.append(" | ".join(cell.text or EMPTY for cell in cells))
-    return [re.sub(r"\s+\|(\s+\|)*\s+", " | ", line.replace(_SOFT_HYPHEN, "")) for line in lines]
+    lines = [re.sub(r"\s+\|(\s+\|)*\s+", " | ", line.replace(_SOFT_HYPHEN, "")) for line in lines]
+    return lines, numbers
+
+
+def _lines(
+    chars: list[_Char], borders: list[_Border], horizontal: list[tuple[float, float, float]]
+) -> list[str]:
+    return _table_lines(chars, borders, horizontal)[0]
 
 
 def page_lines(page: Any) -> str:
     """Строки страницы, ячейки разделены « | ». Повёрнутый на 90° текст идёт отдельным блоком."""
+    return document_lines([page])[0]
+
+
+def document_lines(document: Iterable[Any]) -> list[str]:
+    """Текст каждой страницы. Таблица может продолжиться на следующей без шапки и номеров граф."""
+    pages = []
+    numbers: list[_Cell] = []
+    for page in document:
+        text, numbers = _page(page, numbers)
+        pages.append(text)
+    return pages
+
+
+def _page(page: Any, before: list[_Cell]) -> tuple[str, list[_Cell]]:
     groups = _chars(page.get_textpage())
     if not groups:
-        return ""
+        return "", []
     segments = _segments(page)
     main = max(groups, key=lambda angle: len(groups[angle]))
     lines: list[str] = []
+    numbers: list[_Cell] = []
     for angle in sorted(groups, key=lambda a: -len(groups[a])):
         if angle == main or len(groups[angle]) >= MIN_SIDE_TEXT:
-            lines += _lines(groups[angle], *_borders(segments, angle))
-    return "\n".join(lines)
+            own = before if angle == main else None
+            found, graphs = _table_lines(groups[angle], *_borders(segments, angle), own)
+            lines += found
+            if angle == main:
+                numbers = graphs
+    return "\n".join(lines), numbers

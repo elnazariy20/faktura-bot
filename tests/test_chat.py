@@ -901,3 +901,20 @@ def test_wrong_inn_on_a_photo_casts_doubt_on_names():
 ])  # fmt: skip
 def test_rows_are_seen_in_the_text(text, lost):
     assert chat._lines_lost(RawDoc.model_validate(NO_LINES), text) is lost
+
+
+def test_missing_rows_of_the_form_are_noticed():
+    """Модель вернула 6 строк из 14, а итоги верные."""
+    text = "[1] 1 | [2а] шт | [9] 5\n[1] 2 | [2а] шт | [9] 6"
+    one = RawDoc.model_validate(RAW)
+    assert chat._lines_lost(one, text)
+    assert not chat._lines_lost(one.model_copy(update={"lines": one.lines * 2}), text)
+    assert not chat._lines_lost(one, text.splitlines()[0])
+
+
+@pytest.mark.parametrize(("name", "kept"), [
+    ("ИНН/КПП продавца", None), ("Покупатель:", None), ('ООО "Продавец"', 'ООО "Продавец"'),
+])  # fmt: skip
+def test_label_is_not_a_company_name(name, kept):
+    raw = RawDoc.model_validate(RAW | {"seller": {"name": name, "inn": None}})
+    assert to_invoice(raw).seller.name == kept

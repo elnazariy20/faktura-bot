@@ -26,7 +26,7 @@ from faktura.config import Settings
 from faktura.extract import MIN_TEXT, PDF_LOCK, SYSTEM_PROMPT, RawDoc, prepare, to_invoice
 from faktura.models import Invoice, LimitReached, ServiceDown, Unreadable, parse_decimal
 from faktura.orient import upright
-from faktura.pdf_text import page_lines
+from faktura.pdf_text import document_lines
 
 log = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ def build_content(data: bytes, mime: str) -> str | list[dict[str, Any]]:
     with PDF_LOCK:
         document = pdfium.PdfDocument(data)
         try:
-            pages = [page_lines(page) for page in document]
+            pages = document_lines(document)
             if all(len(text) >= MIN_TEXT for text in pages):
                 return "\n\n".join(f"[page {no}]\n{text}" for no, text in enumerate(pages, 1))
             if len(pages) > MAX_SCAN_PAGES:
@@ -205,6 +205,12 @@ _UPD = {"unit": "2а", "qty": "3", "price": "4", "vat_rate": "7", "vat": "8", "t
 _TORG = {"unit": "4", "qty": "10", "price": "11", "vat_rate": "13", "vat": "14", "total": "15"}
 
 
+def _columns(text: str) -> dict[str, str] | None:
+    if "[2а]" in text:
+        return _UPD
+    return _TORG if "ТОВАРНАЯ НАКЛАДНАЯ" in text and "[15]" in text else None
+
+
 def _item_cells(rows: list[str], total: str) -> list[dict[str, str]]:
     """Ячейки каждой строки товара. Суммы бывают напечатаны чуть выше или ниже названия."""
     tables = []
@@ -247,11 +253,7 @@ def _same_order(raw: RawDoc, items: list[dict[str, str]], column: str) -> bool:
 
 def _bind_cells(raw: RawDoc, text: str) -> None:
     """Числа строк берутся из граф бланка: модель принимает код единицы 796 за количество."""
-    if "[2а]" in text:
-        columns = _UPD
-    elif "ТОВАРНАЯ НАКЛАДНАЯ" in text and "[15]" in text:
-        columns = _TORG
-    else:
+    if (columns := _columns(text)) is None:
         return
     items = _item_cells(text.splitlines(), columns["total"])
     if len(items) != len(raw.lines):
@@ -408,9 +410,14 @@ class _NoNumbers(ValueError):
 
 
 def _lines_lost(raw: RawDoc, content: str | list[dict[str, Any]]) -> bool:
-    """Сумма есть, а строк товаров нет. Такой ответ бывает случайным, при повторе строки есть."""
-    if not raw.is_invoice or raw.lines:
+    """Сумма есть, а строк товаров нет или меньше, чем в бланке. При повторе они бывают."""
+    if not raw.is_invoice:
         return False
+    if raw.lines:
+        columns = _columns(content) if isinstance(content, str) else None
+        if columns is None:
+            return False
+        return len(raw.lines) < len(_item_cells(str(content).splitlines(), columns["total"]))
     if isinstance(content, list):
         return bool(parse_decimal(raw.total_gross))
     # В тексте видно, есть ли что читать: номер строки, за ним название.
@@ -511,7 +518,7 @@ class ChatReader:
         spent: dict[str, float] = {}  # сколько секунд занял каждый сервис
         failed: set[Step] = set()  # этот документ модель не осилила, спрашивать её снова незачем
         unreadable: Unreadable | None = None
-        spare: RawDoc | None = None  # ответ без строк товаров: на случай, если лучше не будет
+        spare: RawDoc | None = None  # ответ не со всеми строками: на случай, если лучше не будет
         while True:
             deferred: set[Step] = set()  # свою долю времени использовали, уступают другим
             for step in steps:
@@ -550,8 +557,9 @@ class ChatReader:
                     raw = None
                 spent[step.provider] = spent.get(step.provider, 0.0) + time.monotonic() - asked
                 if raw is not None and _lines_lost(raw, content):
-                    log.warning("%s: в ответе нет строк товаров", step.model)
-                    spare = spare or raw
+                    log.warning("%s: в ответе не все строки товаров", step.model)
+                    if spare is None or len(raw.lines) > len(spare.lines):
+                        spare = raw
                     failed.add(step)
                     continue
                 if raw is not None:
@@ -599,7 +607,8 @@ class ChatReader:
             try:
                 raw = await self._ask(step, _body(step, content, attempt), timeout)
                 if raw is not None and _lines_lost(raw, content):
-                    spare = raw
+                    if spare is None or len(raw.lines) > len(spare.lines):
+                        spare = raw
                 elif raw is not None or self._left(step) > 0:
                     return raw or spare
             except _NoNumbers:
