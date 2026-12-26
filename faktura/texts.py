@@ -58,6 +58,10 @@ STALE = "Эта карточка устарела. Пришлите докуме
 PHOTO_NOTE = (
     "📷 Прочитано с фото: сверьте названия, количество и цены. PDF от поставщика читается надёжнее."
 )
+PHOTO_BAD_INN = (
+    "📷 ИНН не сошёлся, значит, мелкий текст на фото мог прочитаться с ошибками. "
+    "Названия компаний тоже сверьте. Лучше пришлите PDF или это же фото файлом, без сжатия."
+)
 EMPTY = "Пока нет сохранённых документов."
 
 
@@ -145,7 +149,8 @@ def card(
         else:
             rows.append("✅ Суммы и ИНН сходятся")
     if inv.from_image and saved_id is None:
-        rows.append(PHOTO_NOTE)
+        misread = any(issue.code == "BAD_INN" for issue in issues)
+        rows.append(PHOTO_BAD_INN if misread else PHOTO_NOTE)
     if duplicate is not None and saved_id is None:
         rows.append(f"⚠️ Такой документ уже сохранён (запись {duplicate}).")
     if saved_id is not None:
