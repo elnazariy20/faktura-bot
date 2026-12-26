@@ -416,8 +416,54 @@ async def test_own_model_request(api, data, status):
     reader, got = await api((status, {}), ok(), steps=(LOCAL, LOCAL))
     assert (await reader.extract(data, "")).number == "7"
     first, second = (body for _, body in got)
-    assert first["response_format"]["type"] == "json_schema"
+    # Со строгой схемой Ollama + qwen3.5:9b оставляет суммы пустыми.
+    assert first["response_format"] == {"type": "json_object"}
+    assert '"is_invoice": true' in first["messages"][0]["content"]  # образец на месте
     assert "response_format" not in second and "reasoning_effort" not in second
+
+
+NO_SUMS = dict.fromkeys(("qty", "price", "vat", "total"), "")
+EMPTY = {
+    **RAW, "lines": [{**dict.fromkeys(chat._LINE), "name": "Болт", "vat_rate": "20", **NO_SUMS}],
+    "total_net": "", "total_vat": None, "total_gross": " ",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("data", [PDF, PHOTO])
+async def test_own_model_answer_without_sums_is_asked_again(api, data, caplog):
+    numbers = {**EMPTY, "lines": [{"name": "Болт", "qty": 2, "price": 1.10, "total": 2.20}]}
+    reader, got = await api(ok(EMPTY), ok(numbers), steps=(LOCAL, LOCAL))
+    [line] = (await reader.extract(data, "")).lines
+    assert len(got) == 2 and "нет ни одной суммы" in caplog.text
+    assert [str(value) for value in (line.qty, line.price, line.total)] == ["2", "1.1", "2.2"]
+
+
+async def test_answer_without_sums_twice_is_not_shown(api):
+    reader, got = await api(ok(EMPTY), ok(EMPTY), steps=(LOCAL, LOCAL))
+    with pytest.raises(Unreadable, match="суммы"):  # сервис работает, дело в документе
+        await reader.extract(PDF, "")
+    assert len(got) == 2
+
+
+async def test_next_model_reads_the_sums(api):
+    reader, got = await api(ok(EMPTY), ok(EMPTY), ok(), steps=([("groq", "a"), ("zai", "b")], []))
+    assert (await reader.extract(PDF, "")).number == "7"
+    assert [body["model"] for _, body in got] == ["a", "a", "b"]
+
+
+@pytest.mark.parametrize("found", [
+    {"total_gross": "0"}, {"total_net": 5}, {"lines": [{"name": "Болт", "qty": "3"}]},
+])  # fmt: skip
+def test_one_sum_is_enough(found):
+    assert not chat._has_sums(chat._parse(json.dumps(EMPTY)))
+    assert chat._has_sums(chat._parse(json.dumps({**EMPTY, **found})))
+
+
+async def test_not_invoice_needs_no_sums(api):
+    reader, got = await api(ok({**EMPTY, "is_invoice": False}), steps=(LOCAL, LOCAL))
+    with pytest.raises(NotInvoice):
+        await reader.extract(PDF, "")
+    assert len(got) == 1
 
 
 async def test_own_model_failure_never_goes_outside(api, monkeypatch):

@@ -55,6 +55,7 @@ _DAILY = re.compile(r"per ?day|limit will reset|resets at|insufficient balance",
 _RETRY_DELAY = re.compile(r'"retryDelay": "(\d+(?:\.\d+)?)s"')
 
 DOWN = "Сервис распознавания сейчас недоступен. Попробуйте ещё раз позже."
+NO_SUMS = "Не удалось прочитать суммы в документе. Пришлите более чёткое фото или PDF."
 _TEXT_NOTE = """
 The document is given as text taken from a PDF. " | " separates table cells, one row per line. \
 "_" is an empty cell: count the cells to match a value with its column heading. \
@@ -269,13 +270,8 @@ def _body(step: Step, content: str | list[dict[str, Any]], attempt: int = 1) -> 
         body |= {"max_tokens": 16000, "temperature": 0}
         system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
         if attempt == 1:  # старые версии серверов этих полей не знают: второй раз без них
-            body |= {
-                "reasoning_effort": "none",
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "invoice", "strict": True, "schema": schema},
-                },
-            }
+            # Не json_schema: с ней qwen3.5:9b в Ollama оставляет количество, цены и суммы пустыми.
+            body |= {"reasoning_effort": "none", "response_format": {"type": "json_object"}}
     elif step.provider == "groq" and not photo:
         body |= {
             "max_completion_tokens": 16000,
@@ -357,6 +353,14 @@ def _parse(text: str) -> RawDoc:
             "lines": [pick(row, _LINE) for row in lines if row is not None],
         }
     )
+
+
+def _has_sums(raw: RawDoc) -> bool:
+    """Есть ли хоть одно число: количество, цена или сумма. Ноль тоже число."""
+    values = [raw.total_net, raw.total_vat, raw.total_gross]
+    for line in raw.lines:
+        values += [line.qty, line.price, line.vat, line.total]
+    return any(parse_decimal(value) is not None for value in values)
 
 
 class _Broken(Exception):
@@ -475,14 +479,20 @@ class ChatReader:
         self, step: Step, content: str | list[dict[str, Any]], timeout: float, deadline: float
     ) -> RawDoc | None:
         """None = не получилось: модель на паузе или дважды ответила не по схеме."""
+        no_sums = False
         for attempt in (1, 2):
             timeout = min(timeout, deadline - time.monotonic())
             if timeout < MIN_TIME:
                 break
             raw = await self._ask(step, _body(step, content, attempt), timeout)
-            if raw is not None or self._left(step) > 0:
+            no_sums = raw is not None and raw.is_invoice and not _has_sums(raw)
+            if no_sums:
+                log.warning("%s: нет ни одной суммы", step.model)
+            elif raw is not None or self._left(step) > 0:
                 return raw
             log.warning("%s: ответ не принят, попытка %d", step.model, attempt)
+        if no_sums:
+            raise Unreadable(NO_SUMS)
         return None
 
     async def _post(
