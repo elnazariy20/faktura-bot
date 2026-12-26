@@ -94,10 +94,16 @@ class RawDoc(_Raw):
     total_gross: str | None
 
 
+_DETAILS = re.compile(r",\s+(?=\d{5,6}\b|ИНН\b|г\.\s)")
+
+
 def to_invoice(raw: RawDoc) -> Invoice:
     if not raw.is_invoice:
         raise NotInvoice
-    invoice = Invoice.model_validate(raw.model_dump(exclude={"is_invoice"}))
+    data = raw.model_dump(exclude={"is_invoice"})
+    for side in ("seller", "buyer"):  # в ТОРГ-12 за названием через запятую идут реквизиты
+        data[side]["name"] = _DETAILS.split(data[side]["name"] or "")[0]
+    invoice = Invoice.model_validate(data)
     if invoice == Invoice():
         raise Unreadable("Документ не удалось разобрать. Пришлите более чёткое фото или PDF.")
     return invoice

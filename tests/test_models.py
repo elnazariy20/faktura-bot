@@ -56,3 +56,8 @@ def test_settings(monkeypatch):
     assert s.demo and s.allowed_users == {1, 22} and s.model == "claude-opus-5-6"
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-value")
     assert not Settings(_env_file=None).demo
+
+
+@pytest.mark.parametrize(("code", "name"), [("643", "RUB"), ("860", "UZS"), ("417", "KGS")])
+def test_numeric_currency_code(code, name):
+    assert Invoice(currency=code).currency == name

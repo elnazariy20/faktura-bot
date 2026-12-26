@@ -202,6 +202,28 @@ def test_legal_form_stays_when_the_name_is_not_under_it(below):
     assert _lines(typed((570, 476, FORM), below), [], []) == [FORM, below[2]]
 
 
+def test_legal_form_split_in_two_lines_joins_the_name():
+    chars = typed(
+        (570, 485, "Общество с ограниченной"), (570, 476, "ответственностью"),
+        (490, 467, "Покупатель:"), (570, 467, "«Альфа»"),
+    )  # fmt: skip
+    assert _lines(chars, [], []) == [f"Покупатель: | {FORM.capitalize()} «Альфа»"]
+
+
+def test_split_legal_form_next_to_its_label_stays():
+    chars = typed(
+        (90, 485, "Продавец:"), (250, 485, "Общество с ограниченной"),
+        (250, 476, "ответственностью"), (250, 467, "«Альфа»"),
+    )  # fmt: skip
+    assert _lines(chars, [], [])[0] == "Продавец: | Общество с ограниченной"
+
+
+def test_kazakh_legal_form_joins_the_name():
+    form = "Товарищество с ограниченной ответственностью"
+    chars = typed((90, 476, form), (90, 467, "«Алатау»"))
+    assert _lines(chars, [], []) == [f"{form} «Алатау»"]
+
+
 def test_legal_form_joins_the_name_inside_a_table():
     borders = [_Border(x, 460, 490) for x in (80, 240, 480, 560, 800)]
     chars = typed((570, 476, FORM), (90, 467, "Кому"), (570, 467, '"ВТОРМЕТ"'))

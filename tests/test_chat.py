@@ -16,7 +16,7 @@ from faktura import chat
 from faktura.chat import ChatReader, Step, bind_printed, build_content, make_steps
 from faktura.config import SAMPLES_DIR, Settings
 from faktura.edits import apply_edit
-from faktura.extract import RawDoc, _is_picture, make_reader
+from faktura.extract import RawDoc, _is_picture, make_reader, to_invoice
 from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.texts import card
 
@@ -416,54 +416,53 @@ async def test_own_model_request(api, data, status):
     reader, got = await api((status, {}), ok(), steps=(LOCAL, LOCAL))
     assert (await reader.extract(data, "")).number == "7"
     first, second = (body for _, body in got)
-    # Со строгой схемой Ollama + qwen3.5:9b оставляет суммы пустыми.
     assert first["response_format"] == {"type": "json_object"}
-    assert '"is_invoice": true' in first["messages"][0]["content"]  # образец на месте
+    assert "$defs" in first["messages"][0]["content"]
     assert "response_format" not in second and "reasoning_effort" not in second
 
 
-NO_SUMS = dict.fromkeys(("qty", "price", "vat", "total"), "")
-EMPTY = {
-    **RAW, "lines": [{**dict.fromkeys(chat._LINE), "name": "Болт", "vat_rate": "20", **NO_SUMS}],
-    "total_net": "", "total_vat": None, "total_gross": " ",
-}  # fmt: skip
+def without_numbers(**changes):
+    line = {"name": "Стол", "unit": "шт", "vat_rate": "12"}
+    line |= dict.fromkeys(("qty", "price", "vat", "total"), "")
+    totals = dict.fromkeys(("total_net", "total_vat", "total_gross"), "")
+    return ok(json.dumps(RAW | {"lines": [line]} | totals | changes))
 
 
 @pytest.mark.parametrize("data", [PDF, PHOTO])
-async def test_own_model_answer_without_sums_is_asked_again(api, data, caplog):
-    numbers = {**EMPTY, "lines": [{"name": "Болт", "qty": 2, "price": 1.10, "total": 2.20}]}
-    reader, got = await api(ok(EMPTY), ok(numbers), steps=(LOCAL, LOCAL))
-    [line] = (await reader.extract(data, "")).lines
-    assert len(got) == 2 and "нет ни одной суммы" in caplog.text
-    assert [str(value) for value in (line.qty, line.price, line.total)] == ["2", "1.1", "2.2"]
+@pytest.mark.parametrize("blank", ["", " ", None])
+async def test_answer_without_any_number_is_asked_again(api, data, blank):
+    """qwen3.5:9b со строгой схемой оставляла пустыми все количества и суммы."""
+    reader, got = await api(without_numbers(total_net=blank), ok(), steps=(LOCAL, LOCAL))
+    assert str((await reader.extract(data, "")).total_gross) == "5.50" and len(got) == 2
 
 
-async def test_answer_without_sums_twice_is_not_shown(api):
-    reader, got = await api(ok(EMPTY), ok(EMPTY), steps=(LOCAL, LOCAL))
+async def test_document_without_numbers_is_not_shown_as_read(api):
+    reader, got = await api(without_numbers(), without_numbers(), steps=(LOCAL, LOCAL))
     with pytest.raises(Unreadable, match="суммы"):  # сервис работает, дело в документе
         await reader.extract(PDF, "")
     assert len(got) == 2
 
 
-async def test_next_model_reads_the_sums(api):
-    reader, got = await api(ok(EMPTY), ok(EMPTY), ok(), steps=([("groq", "a"), ("zai", "b")], []))
-    assert (await reader.extract(PDF, "")).number == "7"
-    assert [body["model"] for _, body in got] == ["a", "a", "b"]
-
-
 @pytest.mark.parametrize("found", [
-    {"total_gross": "0"}, {"total_net": 5}, {"lines": [{"name": "Болт", "qty": "3"}]},
+    {"total_gross": "5.50"}, {"total_gross": "0"}, {"total_net": 5},
+    {"lines": [{"name": "Стол", "qty": "3"}]},
 ])  # fmt: skip
-def test_one_sum_is_enough(found):
-    assert not chat._has_sums(chat._parse(json.dumps(EMPTY)))
-    assert chat._has_sums(chat._parse(json.dumps({**EMPTY, **found})))
+async def test_one_number_is_enough(api, found):
+    reader, got = await api(without_numbers(**found), steps=(LOCAL, LOCAL))
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 1
 
 
-async def test_not_invoice_needs_no_sums(api):
-    reader, got = await api(ok({**EMPTY, "is_invoice": False}), steps=(LOCAL, LOCAL))
+async def test_not_invoice_needs_no_numbers(api):
+    reader, got = await api(without_numbers(is_invoice=False), steps=(LOCAL, LOCAL))
     with pytest.raises(NotInvoice):
         await reader.extract(PDF, "")
     assert len(got) == 1
+
+
+async def test_next_model_reads_what_the_first_left_empty(api):
+    queue = [("groq", "g1"), ("zai", "z1")]
+    reader, got = await api(without_numbers(), without_numbers(), ok(), steps=(queue, queue))
+    assert (await reader.extract(PDF, "")).number == "7" and len(got) == 3
 
 
 async def test_own_model_failure_never_goes_outside(api, monkeypatch):
@@ -612,7 +611,7 @@ def test_inn_and_dashed_total_come_from_the_page():
     assert (fixed.seller.inn, fixed.buyer.inn) == ("3600000000", "3664063243")
     assert fixed.total_gross == fixed.lines[0].total == "535808.00"
     printed = bind_printed(raw_doc(total_gross="7"), UPD.replace("[9] ---", "[9] 642 969,60"))
-    assert printed.total_gross == "7" and printed.lines[0].total is None
+    assert printed.total_gross == "7" and printed.lines[0].total == "642969.60"
 
 
 def test_torg_inn_and_doubtful_labels():
@@ -673,6 +672,53 @@ def test_torg_number_comes_from_the_page():
     row = "ТОВАРНАЯ НАКЛАДНАЯ | 2 | 01.09.2025 | _ | дата"
     assert bind_printed(raw_doc(number="25"), row).number == "2"
     assert bind_printed(raw_doc(), "ТОВАРНАЯ НАКЛАДНАЯ | _ | дата").number == "7"
+
+
+def numbers(line):
+    return line.unit, line.qty, line.price, line.vat_rate, line.vat, line.total
+
+
+def test_line_numbers_come_from_the_form_columns():
+    """Модель принимала код единицы 796 за количество, а «10 000» выше строки не видела."""
+    wrong = raw_doc().lines[0].model_dump() | {"unit": "796", "qty": "796", "total": "1"}
+    torg = """ТОВАРНАЯ НАКЛАДНАЯ | 2 | 01.09.2025
+[1] | [2] | [4] | [5] | [10] | [11] | [13] | [14] | [15]
+[1] 1 | [2] Лом | [4] шт | [5] 796 | [10] 2,000 | [11] 25 000,00 | [13] 20% | [14] 1,00 | [15] 6,00
+Итого | [10] 2,000 | [11] Х | [15] 6,00"""
+    line = bind_printed(raw_doc(lines=[wrong]), torg).lines[0]
+    assert numbers(line) == ("шт", "2.000", "25000.00", "20", "1.00", "6.00")
+    upd = """[1] | [1а] | [2] | [2а] | [3] | [4] | [5] | [7] | [8] | [9]
+[4] 10 000 | [5] 100 000 | [8] 22 000 | [9] 122 000
+[1] 1 | [1а] Лом | [2] 796 | [2а] шт | [3] 10 | [7] 22%
+Всего к оплате (9) | [5] 100 000 | [8] 22 000 | [9] 122 000"""
+    line = bind_printed(raw_doc(lines=[wrong]), upd).lines[0]
+    assert numbers(line) == ("шт", "10", "10000", "22", "22000", "122000")
+    # Строк в ответе и в бланке не поровну: чьи это числа, неизвестно.
+    assert bind_printed(raw_doc(lines=[wrong] * 2), upd).lines[0].qty == "796"
+
+
+def test_invented_quantity_is_dropped():
+    row = "[1] 1 | [1а] Лом | [2а] | [5] 45 000,00 | [8] 9 900,00 | [9] 54 900,00"
+    made_up = raw_doc().lines[0].model_dump() | {"qty": "45", "price": "1000", "unit": None}
+    line = bind_printed(raw_doc(lines=[made_up]), row).lines[0]
+    assert (line.qty, line.price, line.total) == (None, None, "54900.00")
+    # Число напечатано, но попало не в свою графу: решает модель.
+    assert bind_printed(raw_doc(lines=[made_up]), f"{row}\n45 | 1000").lines[0].qty == "45"
+
+
+@pytest.mark.parametrize(
+    ("read", "shown"),
+    [
+        ('ООО "Весна", 125047, г. Москва, тел. 1', 'ООО "Весна"'),
+        ('ООО "Абрис", ИНН 6729017878', 'ООО "Абрис"'),
+        ("ООО «А», г. Орёл", "ООО «А»"),
+        ("ООО «Дом», ООО «Дом»", "ООО «Дом», ООО «Дом»"),
+        (None, None),
+    ],
+)
+def test_party_name_has_no_address(read, shown):
+    raw = raw_doc(seller={"name": read, "inn": None})
+    assert to_invoice(raw).seller.name == shown
 
 
 def test_date_absent_from_the_page_is_dropped():

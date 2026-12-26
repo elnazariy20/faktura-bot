@@ -30,6 +30,7 @@ from faktura.pdf_text import page_lines
 
 log = logging.getLogger(__name__)
 
+NO_NUMBERS = "Не удалось прочитать суммы. Пришлите более чёткое фото или PDF от поставщика."
 URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -55,7 +56,6 @@ _DAILY = re.compile(r"per ?day|limit will reset|resets at|insufficient balance",
 _RETRY_DELAY = re.compile(r'"retryDelay": "(\d+(?:\.\d+)?)s"')
 
 DOWN = "Сервис распознавания сейчас недоступен. Попробуйте ещё раз позже."
-NO_SUMS = "Не удалось прочитать суммы в документе. Пришлите более чёткое фото или PDF."
 _TEXT_NOTE = """
 The document is given as text taken from a PDF. " | " separates table cells, one row per line. \
 "_" is an empty cell: count the cells to match a value with its column heading. \
@@ -194,6 +194,56 @@ def _drop_wrapped_rows(raw: RawDoc, rows: list[str]) -> None:
     raw.lines = kept
 
 
+# Графы официальных бланков: УПД и счёт-фактура, ТОРГ-12
+_UPD = {"unit": "2а", "qty": "3", "price": "4", "vat_rate": "7", "vat": "8", "total": "9"}
+_TORG = {"unit": "4", "qty": "10", "price": "11", "vat_rate": "13", "vat": "14", "total": "15"}
+
+
+def _item_cells(rows: list[str], total: str) -> list[dict[str, str]]:
+    """Ячейки каждой строки товара. Суммы бывают напечатаны чуть выше или ниже названия."""
+    tables = [{} if row.startswith(("Всего", "Итого")) else _cells(row) for row in rows]
+    items = []
+    for i, cells in enumerate(tables):
+        if not cells.get("1", "").isdigit():
+            continue
+        if total not in cells:
+            near = [
+                other
+                for other in (*tables[max(0, i - 1) : i], *tables[i + 1 : i + 2])
+                if "1" not in other and _AMOUNT.fullmatch(other.get(total, ""))
+            ]
+            if len(near) == 1:  # две — неизвестно, какая от этого товара
+                cells = near[0] | cells
+        items.append(cells)
+    return items
+
+
+def _bind_cells(raw: RawDoc, text: str) -> None:
+    """Числа строк берутся из граф бланка: модель принимает код единицы 796 за количество."""
+    if "[2а]" in text:
+        columns = _UPD
+    elif "ТОВАРНАЯ НАКЛАДНАЯ" in text and "[15]" in text:
+        columns = _TORG
+    else:
+        return
+    items = _item_cells(text.splitlines(), columns["total"])
+    if len(items) != len(raw.lines):
+        return
+    printed = {parse_decimal(cell) for cell in re.split(r"\||\[\d{1,2}[а-я]?\]|\n", text)}
+    for line, cells in zip(raw.lines, items, strict=True):
+        for name, column in columns.items():
+            cell = cells.get(column, "").rstrip("% ")
+            if name == "unit":
+                if cell and not _DASH.fullmatch(cell) and (line.unit or "0").isdigit():
+                    line.unit = cell
+            elif _AMOUNT.fullmatch(cell) and (value := parse_decimal(cell)) is not None:
+                if parse_decimal(getattr(line, name)) != value:
+                    setattr(line, name, str(value))
+            elif name in ("qty", "price") and (not cell or _DASH.fullmatch(cell)):
+                if parse_decimal(getattr(line, name)) not in printed:
+                    setattr(line, name, None)  # графа пустая, и такого числа на странице нет
+
+
 def _date_is_printed(date: str, text: str) -> bool:
     """Пустую дату модель может выдумать. Год должен быть на странице."""
     if not (year := re.match(r"(20\d\d)-", date)):
@@ -229,6 +279,7 @@ def bind_printed(raw: RawDoc, text: str) -> RawDoc:
     if "[2а]" in text:
         _drop_wrapped_rows(raw, text.splitlines())
     _bind_names(raw, text.splitlines())
+    _bind_cells(raw, text)
     if not raw.currency and _ROUBLES.search(text) and "белорус" not in text.lower():
         raw.currency = "RUB"
     if "[2а]" not in text:  # номера граф ТОРГ-12 значат другое
@@ -268,10 +319,13 @@ def _body(step: Step, content: str | list[dict[str, Any]], attempt: int = 1) -> 
     body: dict[str, Any] = {"model": step.model}
     if step.provider == "local":
         body |= {"max_tokens": 16000, "temperature": 0}
-        system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
-        if attempt == 1:  # старые версии серверов этих полей не знают: второй раз без них
-            # Не json_schema: с ней qwen3.5:9b в Ollama оставляет количество, цены и суммы пустыми.
+        # Замер qwen3.5:9b в Ollama, верно полей из 400: схема текстом и json_object — 395,
+        # образец и json_object — 391, образец и строгая схема — 133 (все суммы пустые).
+        if attempt == 1:
+            system += _JSON_NOTE + json.dumps(schema, ensure_ascii=False)
             body |= {"reasoning_effort": "none", "response_format": {"type": "json_object"}}
+        else:  # старые версии серверов этих полей не знают: второй раз без них
+            system += _EXAMPLE_NOTE + json.dumps(_EXAMPLE, ensure_ascii=False)
     elif step.provider == "groq" and not photo:
         body |= {
             "max_completion_tokens": 16000,
@@ -316,6 +370,10 @@ def _json_text(text: str) -> str:
     return text[start : end + 1]
 
 
+class _NoNumbers(ValueError):
+    """Строки прочитаны, а количества и суммы все пустые: модель не справилась."""
+
+
 def _parse(text: str) -> RawDoc:
     """Ответ модели. ValueError с причиной, если это не данные документа.
 
@@ -344,7 +402,7 @@ def _parse(text: str) -> RawDoc:
     lines = data.get("lines") or []
     if not isinstance(lines, list):
         raise ValueError("неверный тип")
-    return RawDoc.model_validate(
+    raw = RawDoc.model_validate(
         {
             **pick(data, RawDoc.model_fields.keys() - {"is_invoice", "seller", "buyer", "lines"}),
             "is_invoice": data["is_invoice"],
@@ -353,14 +411,12 @@ def _parse(text: str) -> RawDoc:
             "lines": [pick(row, _LINE) for row in lines if row is not None],
         }
     )
-
-
-def _has_sums(raw: RawDoc) -> bool:
-    """Есть ли хоть одно число: количество, цена или сумма. Ноль тоже число."""
-    values = [raw.total_net, raw.total_vat, raw.total_gross]
+    numbers = [raw.total_net, raw.total_vat, raw.total_gross]
     for line in raw.lines:
-        values += [line.qty, line.price, line.vat, line.total]
-    return any(parse_decimal(value) is not None for value in values)
+        numbers += [line.qty, line.price, line.vat, line.total]
+    if raw.is_invoice and raw.lines and all(parse_decimal(value) is None for value in numbers):
+        raise _NoNumbers("нет ни одного числа")
+    return raw
 
 
 class _Broken(Exception):
@@ -479,20 +535,20 @@ class ChatReader:
         self, step: Step, content: str | list[dict[str, Any]], timeout: float, deadline: float
     ) -> RawDoc | None:
         """None = не получилось: модель на паузе или дважды ответила не по схеме."""
-        no_sums = False
+        empty = False
         for attempt in (1, 2):
             timeout = min(timeout, deadline - time.monotonic())
             if timeout < MIN_TIME:
                 break
-            raw = await self._ask(step, _body(step, content, attempt), timeout)
-            no_sums = raw is not None and raw.is_invoice and not _has_sums(raw)
-            if no_sums:
-                log.warning("%s: нет ни одной суммы", step.model)
-            elif raw is not None or self._left(step) > 0:
-                return raw
+            try:
+                raw = await self._ask(step, _body(step, content, attempt), timeout)
+                if raw is not None or self._left(step) > 0:
+                    return raw
+            except _NoNumbers:
+                empty = True
             log.warning("%s: ответ не принят, попытка %d", step.model, attempt)
-        if no_sums:
-            raise Unreadable(NO_SUMS)
+        if empty:
+            raise Unreadable(NO_NUMBERS)
         return None
 
     async def _post(
@@ -564,6 +620,8 @@ class ChatReader:
             raise Unreadable("В документе слишком много строк. Разделите его на части.")
         try:
             return _parse(text or "")
+        except _NoNumbers:
+            raise
         except ValueError as exc:  # причина без текста ответа: в нём данные документа
             log.warning("%s: %s, символов %d", step.model, exc, len(text or ""))
             return None
