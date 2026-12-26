@@ -1,6 +1,7 @@
 """Модели без сети: настоящий aiohttp-клиент против локального сервера."""
 
 import asyncio
+import base64
 import io
 import json
 import threading
@@ -19,11 +20,16 @@ from faktura.edits import apply_edit
 from faktura.extract import RawDoc, _is_picture, make_reader, to_invoice
 from faktura.models import Invoice, LimitReached, NotInvoice, ServiceDown, Unreadable
 from faktura.texts import card
+from faktura.validate import validate
 
 PARTY = {"name": "ООО", "inn": "0012045782"}
 RAW = {
     "is_invoice": True, "number": "7", "date": "2026-12-23", "seller": PARTY, "buyer": PARTY,
-    "currency": "RUB", "lines": [], "total_net": None, "total_vat": None, "total_gross": "5.50",
+    "currency": "RUB", "total_net": None, "total_vat": None, "total_gross": "5.50",
+    "lines": [
+        {"name": "Стол"}
+        | dict.fromkeys(("unit", "qty", "price", "vat_rate", "vat", "total")),
+    ],
 }  # fmt: skip
 PDF = (SAMPLES_DIR / "files/11_bad_total.pdf").read_bytes()
 PHOTO = (SAMPLES_DIR / "files/08_photo_rf.jpg").read_bytes()
@@ -649,7 +655,11 @@ def test_real_documents(name, expected):
 @pytest.mark.parametrize(
     ("row", "read", "result"),
     [
-        ("[1] 1 | [2] Форма прямоуг.145х120", "Форма прямоугольная 145х120", "Форма прямоуг.145х120"),  # noqa: E501
+        (
+            "[1] 1 | [2] Форма прямоуг.145х120",
+            "Форма прямоугольная 145х120",
+            "Форма прямоуг.145х120",
+        ),  # noqa: E501
         ("[1] 1 | [1а] Станок SK-800 | [2] 796", "Станок SK800", "Станок SK-800"),
         ("[1] 1 | [2] Форма алюминиевая", "Форма алюминиевая 145х120", "Форма алюминиевая 145х120"),
         ("[1] 1 | [2] Болт", "Гайка", "Гайка"),
@@ -824,3 +834,70 @@ def test_binding_does_not_spoil_correct_answers(path):
     raw = RawDoc.model_validate({"is_invoice": True, **right})
     text = build_content(path.read_bytes(), "application/pdf")
     assert bind_printed(raw, text) == raw
+
+
+NO_LINES = RAW | {"lines": []}
+
+
+@pytest.mark.parametrize("data", [PDF, PHOTO])
+async def test_answer_without_lines_is_asked_again(api, data):
+    """Счёт-фактура на 14 строк: пришли только итоги, а при повторе все строки."""
+    reader, got = await api(ok(NO_LINES), ok())
+    assert len((await reader.extract(data, "")).lines) == 1 and len(got) == 2
+
+
+async def test_next_model_finds_the_lines(api):
+    queue = [("groq", "g1"), ("zai", "z1")]
+    reader, got = await api(ok(NO_LINES), ok(NO_LINES), ok(), steps=(queue, queue))
+    assert len((await reader.extract(PDF, "")).lines) == 1 and len(got) == 3
+
+
+async def test_totals_are_shown_if_no_model_finds_lines(api):
+    reader, got = await api(ok(NO_LINES), ok(NO_LINES))
+    invoice = await reader.extract(PDF, "")
+    assert str(invoice.total_gross) == "5.50" and not invoice.lines and len(got) == 2
+
+
+async def test_failed_second_try_keeps_the_totals(api):
+    reader, _ = await api(ok(NO_LINES), (429, {"error": {"message": "per day"}}, "900"))
+    assert str((await reader.extract(PDF, "")).total_gross) == "5.50"
+
+
+async def test_page_without_rows_is_not_asked_again(api):
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out)
+    pdf.drawString(50, 700, "Invoice 7 for consulting services, total amount 5.50 RUB")
+    pdf.save()
+    reader, got = await api(ok(NO_LINES))
+    await reader.extract(out.getvalue(), "")
+    assert len(got) == 1
+
+
+def test_scan_on_a_tiny_page_keeps_its_pixels():
+    """Приложение-сканер сохранило лист А4 как страницу 12 см: мелкий текст пропадал."""
+    from reportlab.lib.utils import ImageReader
+
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=(337, 242))
+    pdf.drawImage(ImageReader(Image.new("RGB", (2020, 1450), "white")), 0, 0, 337, 242)
+    pdf.save()
+    [part] = build_content(out.getvalue(), "")
+    jpeg = base64.b64decode(part["image_url"]["url"].split(",")[1])
+    assert max(Image.open(io.BytesIO(jpeg)).size) >= 1990
+
+
+def test_wrong_inn_on_a_photo_casts_doubt_on_names():
+    invoice = to_invoice(
+        RawDoc.model_validate(RAW | {"seller": {"name": "А", "inn": "7727029996"}})
+    )
+    invoice.from_image = True
+    assert "Названия компаний тоже" in card(invoice, validate(invoice), None, demo=False)
+    assert "Названия компаний тоже" not in card(invoice, [], None, demo=False)
+
+
+@pytest.mark.parametrize(("text", "lost"), [
+    ("[1] 1 | [1а] Стол", True), ("[А] 12.43.1 | [1] 1 | [1а] Станок", True),
+    ("7 | мм | - | 778 | упак", True), ("[1] 1 | [2] 2 | [3] 3", False), ("Итого | 5.50", False),
+])  # fmt: skip
+def test_rows_are_seen_in_the_text(text, lost):
+    assert chat._lines_lost(RawDoc.model_validate(NO_LINES), text) is lost

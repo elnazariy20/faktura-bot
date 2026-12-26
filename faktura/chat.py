@@ -37,6 +37,8 @@ URLS = {
     "zai": "https://api.z.ai/api/paas/v4/chat/completions",
 }
 MAX_SCAN_PAGES = 3  # больше картинок в одном запросе Groq не принимает
+SCAN_SIDE = 2000  # длинная сторона скана в пикселях
+MAX_SCALE = 10
 MAX_WAIT = 75  # всего на документ: минутный лимит можно переждать, суточный — нет
 MAX_TIME = 240  # на весь PDF с текстом, на фото — photo_time: человек ждёт
 MIN_TIME = 3  # за меньшее время модель не ответит, спрашивать незачем
@@ -123,7 +125,8 @@ def build_content(data: bytes, mime: str) -> str | list[dict[str, Any]]:
                 )
             scans = []
             for page in document:
-                scale = min(2.5, 2000 / max(page.get_size()))
+                # Приложения-сканеры ставят любой размер страницы, иногда с ладонь: мерим в пикселях
+                scale = min(MAX_SCALE, SCAN_SIDE / max(page.get_size()))
                 scans.append(page.render(scale=scale).to_pil().convert("RGB"))
         except pdfium.PdfiumError as exc:
             raise Unreadable("PDF не читается. Сохраните его заново и пришлите ещё раз.") from exc
@@ -404,6 +407,20 @@ class _NoNumbers(ValueError):
     """Строки прочитаны, а количества и суммы все пустые: модель не справилась."""
 
 
+def _lines_lost(raw: RawDoc, content: str | list[dict[str, Any]]) -> bool:
+    """Сумма есть, а строк товаров нет. Такой ответ бывает случайным, при повторе строки есть."""
+    if not raw.is_invoice or raw.lines:
+        return False
+    if isinstance(content, list):
+        return bool(parse_decimal(raw.total_gross))
+    # В тексте видно, есть ли что читать: номер строки, за ним название.
+    # В УПД перед номером бывает код товара: «[А] 12.43.1 | [1] 1 | [1а] Станок».
+    rows = re.search(
+        r"^(?:\[1\] )?\d{1,3} \| .*[^\W\d_]{3}|\| \[1\] \d{1,3} \| .*[^\W\d_]{3}", content, re.M
+    )
+    return bool(rows) and bool(parse_decimal(raw.total_gross))
+
+
 def _parse(text: str) -> RawDoc:
     """Ответ модели. ValueError с причиной, если это не данные документа.
 
@@ -494,6 +511,7 @@ class ChatReader:
         spent: dict[str, float] = {}  # сколько секунд занял каждый сервис
         failed: set[Step] = set()  # этот документ модель не осилила, спрашивать её снова незачем
         unreadable: Unreadable | None = None
+        spare: RawDoc | None = None  # ответ без строк товаров: на случай, если лучше не будет
         while True:
             deferred: set[Step] = set()  # свою долю времени использовали, уступают другим
             for step in steps:
@@ -531,12 +549,19 @@ class ChatReader:
                 except _Broken:
                     raw = None
                 spent[step.provider] = spent.get(step.provider, 0.0) + time.monotonic() - asked
+                if raw is not None and _lines_lost(raw, content):
+                    log.warning("%s: в ответе нет строк товаров", step.model)
+                    spare = spare or raw
+                    failed.add(step)
+                    continue
                 if raw is not None:
                     self._pauses.pop(step, None)
                     log.info("Прочитано: %s", step.model)
                     return raw
                 if self._left(step) <= 0:
                     failed.add(step)
+            if spare is not None:
+                return spare
             waiting = [step for step in steps if step not in failed]
             busy = [self._left(step) for step in waiting if step not in deferred]
             wait = max(0.0, min(busy, default=0.0 if deferred else MAX_WAIT + 1.0))
@@ -566,20 +591,23 @@ class ChatReader:
     ) -> RawDoc | None:
         """None = не получилось: модель на паузе или дважды ответила не по схеме."""
         empty = False
+        spare: RawDoc | None = None
         for attempt in (1, 2):
             timeout = min(timeout, deadline - time.monotonic())
             if timeout < MIN_TIME:
                 break
             try:
                 raw = await self._ask(step, _body(step, content, attempt), timeout)
-                if raw is not None or self._left(step) > 0:
-                    return raw
+                if raw is not None and _lines_lost(raw, content):
+                    spare = raw
+                elif raw is not None or self._left(step) > 0:
+                    return raw or spare
             except _NoNumbers:
                 empty = True
             log.warning("%s: ответ не принят, попытка %d", step.model, attempt)
-        if empty:
+        if empty and spare is None:
             raise Unreadable(NO_NUMBERS)
-        return None
+        return spare
 
     async def _post(
         self, step: Step, body: dict[str, Any], seconds: float
