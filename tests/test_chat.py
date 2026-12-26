@@ -706,12 +706,78 @@ def test_invented_quantity_is_dropped():
     assert bind_printed(raw_doc(lines=[made_up]), f"{row}\n45 | 1000").lines[0].qty == "45"
 
 
+HEAD = "[1] | [1а] | [2] | [2а] | [3] | [4] | [5] | [7] | [8] | [9]\n"
+
+
+def upd_line(text, name="Лом", **read):
+    line = dict.fromkeys(chat._LINE) | {"name": name, "unit": "шт"}
+    return bind_printed(raw_doc(lines=[line | read]), HEAD + text).lines[0]
+
+
+def test_amount_split_between_rows_is_left_to_the_model():
+    text = """[8] 2 633 | [9] 14 603
+[1] 1 | [1а] Лом | [2а] шт | [3] 2 | [8] 400,00 | [9] 400,00"""
+    line = upd_line(text, qty="2", vat="2633400.00", total="14603400.00")
+    assert (line.qty, line.vat, line.total) == ("2", "2633400.00", "14603400.00")
+
+
+@pytest.mark.parametrize("label", ["[1а] Всего", "[1б] Всего", "[2а] Всего", "[1] Итого", "Всего"])
+def test_document_total_is_not_taken_for_a_line(label):
+    text = f"""[1] 1 | [1а] Лом | [2а] шт | [3] 1
+{label} к оплате (9) | [5] 100,00 | [8] 22,00 | [9] 122,00"""
+    line = upd_line(text, qty="1")
+    assert (line.vat, line.total) == (None, None)
+
+
+def test_item_named_total_keeps_its_numbers():
+    text = "[1] 1 | [1а] Крем Всего | [2а] шт | [3] 2 | [9] 122,00"
+    line = upd_line(text, "Крем Всего", total="1")
+    assert (line.qty, line.total) == ("2", "122.00")
+
+
+@pytest.mark.parametrize("glued", ["10  5 000,00", "10 5 000,00", "10  500,00"])
+def test_two_numbers_in_one_cell_are_left_to_the_model(glued):
+    text = f"[1] 1 | [1а] Лом | [2а] шт | [4] {glued} | [9] 50 000,00"
+    line = upd_line(text, qty="10", price="5000.00", total="1")
+    assert (line.qty, line.price, line.total) == ("10", "5000.00", "50000.00")
+
+
+def test_amount_between_two_items_is_left_to_the_model():
+    text = """[1] 1 | [1а] Стол | [2а] шт | [3] 1
+[8] 20,00 | [9] 120,00
+[1] 2 | [1а] Подарок | [2а] шт | [3] 1"""
+    line = {"unit": "шт", "qty": "1", "price": None, "vat_rate": None, "vat": None}
+    lines = [line | {"name": "Стол", "total": "120.00"}, line | {"name": "Подарок", "total": None}]
+    fixed = bind_printed(raw_doc(lines=lines), HEAD + text).lines
+    assert [x.total for x in fixed] == ["120.00", None]
+
+
+def test_lines_in_another_order_keep_their_numbers():
+    text = "\n".join(
+        f"[1] {no} | [1а] {name} | [2а] шт | [3] {no} | [9] {no}00,00"
+        for no, name in enumerate(("Стол", "Стул", "Шкаф"), 1)
+    )
+    line = {"unit": "шт", "price": None, "vat_rate": None, "vat": None}
+    lines = [
+        line | {"name": name, "qty": str(no), "total": f"{no}00"}
+        for name, no in (("Стол", 1), ("Шкаф", 3), ("Стул", 2))
+    ]
+    fixed = bind_printed(raw_doc(lines=lines), HEAD + text).lines
+    assert [(x.name, x.qty, x.total) for x in fixed] == [
+        ("Стол", "1", "100"), ("Шкаф", "3", "300"), ("Стул", "2", "200"),
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("read", "shown"),
     [
         ('ООО "Весна", 125047, г. Москва, тел. 1', 'ООО "Весна"'),
         ('ООО "Абрис", ИНН 6729017878', 'ООО "Абрис"'),
         ("ООО «А», г. Орёл", "ООО «А»"),
+        ("ООО «Торговый дом «Весна», 125047, г. Орёл", "ООО «Торговый дом «Весна»"),
+        ("ООО «Торговый дом, г. Тула»", "ООО «Торговый дом, г. Тула»"),
+        ('ООО "Дом, г. Тула", г. Тула', 'ООО "Дом, г. Тула"'),
+        ("125047, г. Москва, ООО «Весна»", "125047, г. Москва, ООО «Весна»"),
         ("ООО «Дом», ООО «Дом»", "ООО «Дом», ООО «Дом»"),
         (None, None),
     ],

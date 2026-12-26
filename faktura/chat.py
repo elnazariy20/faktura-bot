@@ -150,6 +150,9 @@ _INN = {
 _TORG_NUMBER = re.compile(r"^ТОВАРНАЯ НАКЛАДНАЯ \| ([^|\n]+?) \| \d\d\.\d\d\.\d{4}\b", re.M)
 _CELL = re.compile(r"\[(\d{1,2}[а-я]?)\] ([^|]*)")
 _AMOUNT = re.compile(r"\d[\d \xa0]*(?:[.,]\d+)?")
+# Одно число: пробел только между тысячами. «10  5 000,00» — это слипшиеся количество и цена
+_PRINTED = re.compile(r"(?:\d{1,3}(?:[ \xa0]\d{3})+|\d+)(?:[.,]\d+)?")
+_TOTAL_ROW = re.compile(r"\b(?:Всего|Итого)\b")
 _ROUBLES = re.compile(r"\bруб(\b|л)|₽", re.IGNORECASE)
 _DASH = re.compile(r"[-–—]+")
 
@@ -201,21 +204,42 @@ _TORG = {"unit": "4", "qty": "10", "price": "11", "vat_rate": "13", "vat": "14",
 
 def _item_cells(rows: list[str], total: str) -> list[dict[str, str]]:
     """Ячейки каждой строки товара. Суммы бывают напечатаны чуть выше или ниже названия."""
-    tables = [{} if row.startswith(("Всего", "Итого")) else _cells(row) for row in rows]
+    tables = []
+    for row in rows:
+        cells = _cells(row)
+        document_total = not cells.get("1", "").isdigit() and _TOTAL_ROW.search(row)
+        tables.append({} if document_total else cells)
+    numbered = [cells.get("1", "").isdigit() for cells in tables]
     items = []
     for i, cells in enumerate(tables):
-        if not cells.get("1", "").isdigit():
+        if not numbered[i]:
             continue
-        if total not in cells:
-            near = [
-                other
-                for other in (*tables[max(0, i - 1) : i], *tables[i + 1 : i + 2])
-                if "1" not in other and _AMOUNT.fullmatch(other.get(total, ""))
-            ]
-            if len(near) == 1:  # две — неизвестно, какая от этого товара
-                cells = near[0] | cells
+        near = [j for j in (i - 1, i + 1) if 0 <= j < len(tables) and "1" not in tables[j]]
+        if total in cells:
+            # Рядом число в той же графе: сумма разбита на две строки, половине верить нельзя.
+            split = {no for j in near for no, cell in tables[j].items() if _AMOUNT.fullmatch(cell)}
+            cells = {no: "?" if no in split else cell for no, cell in cells.items()}
+        else:
+            near = [j for j in near if _PRINTED.fullmatch(tables[j].get(total, ""))]
+            # Две строки сумм или одна между двумя товарами: неизвестно, чья она.
+            if len(near) == 1 and sum(numbered[max(0, near[0] - 1) : near[0] + 2]) == 1:
+                cells = tables[near[0]] | cells
         items.append(cells)
     return items
+
+
+def _same_order(raw: RawDoc, items: list[dict[str, str]], column: str) -> bool:
+    """Строки ответа идут как в бланке. Иначе товар получил бы числа соседа."""
+    read = ["".join((line.name or "").lower().split()) for line in raw.lines]
+    printed = ["".join(cells.get(column, "").lower().split()) for cells in items]
+
+    def same(one: str, other: str) -> bool:
+        return bool(one and other) and (one in other or other in one)
+
+    return all(
+        same(name, own) or not any(same(name, other) for other in printed)
+        for name, own in zip(read, printed, strict=True)
+    )
 
 
 def _bind_cells(raw: RawDoc, text: str) -> None:
@@ -229,17 +253,23 @@ def _bind_cells(raw: RawDoc, text: str) -> None:
     items = _item_cells(text.splitlines(), columns["total"])
     if len(items) != len(raw.lines):
         return
+    if not _same_order(raw, items, "1а" if columns is _UPD else "2"):
+        return
     printed = {parse_decimal(cell) for cell in re.split(r"\||\[\d{1,2}[а-я]?\]|\n", text)}
     for line, cells in zip(raw.lines, items, strict=True):
+        values = [
+            cells.get(column, "").rstrip("% ") for column in (columns["qty"], columns["price"])
+        ]
+        clear = all(not v or _DASH.fullmatch(v) or _PRINTED.fullmatch(v) for v in values)
         for name, column in columns.items():
             cell = cells.get(column, "").rstrip("% ")
             if name == "unit":
                 if cell and not _DASH.fullmatch(cell) and (line.unit or "0").isdigit():
                     line.unit = cell
-            elif _AMOUNT.fullmatch(cell) and (value := parse_decimal(cell)) is not None:
+            elif _PRINTED.fullmatch(cell) and (value := parse_decimal(cell)) is not None:
                 if parse_decimal(getattr(line, name)) != value:
                     setattr(line, name, str(value))
-            elif name in ("qty", "price") and (not cell or _DASH.fullmatch(cell)):
+            elif clear and name in ("qty", "price") and (not cell or _DASH.fullmatch(cell)):
                 if parse_decimal(getattr(line, name)) not in printed:
                     setattr(line, name, None)  # графа пустая, и такого числа на странице нет
 

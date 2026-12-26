@@ -97,12 +97,23 @@ class RawDoc(_Raw):
 _DETAILS = re.compile(r",\s+(?=\d{5,6}\b|ИНН\b|г\.\s)")
 
 
+def _without_details(name: str) -> str:
+    """Название до реквизитов. Запятую внутри кавычек и адрес перед названием не трогаем."""
+    for comma in _DETAILS.finditer(name):
+        before, after = name[: comma.start()], name[comma.end() :]
+        in_quotes = before.count("«") > before.count("»") and "»" in after.split("«")[0]
+        in_quotes |= before.count('"') % 2 == 1 and '"' in after
+        if not in_quotes and re.search(r"[^\W\d]", before):
+            return before
+    return name
+
+
 def to_invoice(raw: RawDoc) -> Invoice:
     if not raw.is_invoice:
         raise NotInvoice
     data = raw.model_dump(exclude={"is_invoice"})
     for side in ("seller", "buyer"):  # в ТОРГ-12 за названием через запятую идут реквизиты
-        data[side]["name"] = _DETAILS.split(data[side]["name"] or "")[0]
+        data[side]["name"] = _without_details(data[side]["name"] or "")
     invoice = Invoice.model_validate(data)
     if invoice == Invoice():
         raise Unreadable("Документ не удалось разобрать. Пришлите более чёткое фото или PDF.")

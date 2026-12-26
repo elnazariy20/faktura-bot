@@ -191,7 +191,9 @@ def _join_split_forms(rows: list[list[_Char]]) -> None:
                 None,
             )
             joins.append((text, rest))
-        if all(rest for _, rest in joins):  # рядом с подписью «Продавец:» не трогаем
+        starts = {id(rest[0]) for _, rest in joins if rest}
+        # Рядом с подписью «Продавец:» не трогаем; одно слово на две колонки — тоже
+        if len(starts) == len(joins):
             for text, rest in joins:
                 if rest:
                     first = lower.index(rest[0])

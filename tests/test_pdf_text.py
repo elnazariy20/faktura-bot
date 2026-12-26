@@ -218,6 +218,12 @@ def test_split_legal_form_next_to_its_label_stays():
     assert _lines(chars, [], [])[0] == "Продавец: | Общество с ограниченной"
 
 
+def test_one_word_under_two_split_forms_is_left_alone():
+    half = "Общество с ограниченной"
+    chars = typed((90, 485, half), (200, 485, half), (140, 476, "ответственностью"))
+    assert _lines(chars, [], []) == [f"{half} | {half}", "ответственностью"]
+
+
 def test_kazakh_legal_form_joins_the_name():
     form = "Товарищество с ограниченной ответственностью"
     chars = typed((90, 476, form), (90, 467, "«Алатау»"))
