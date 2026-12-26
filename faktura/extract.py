@@ -97,7 +97,12 @@ class RawDoc(_Raw):
 _DETAILS = re.compile(r",\s+(?=\d{5,6}\b|ИНН\b|г\.\s)")
 
 
-_LABEL = re.compile(r"(?:ИНН|КПП|продав\w*|покупател\w*|[/\s:])+", re.IGNORECASE)
+_LABEL = re.compile(r"ИНН|КПП|продав\w*|покупател\w*", re.IGNORECASE)
+
+
+def _is_label(name: str) -> bool:
+    # По словам: одно выражение с повтором внутри повтора зависает на длинном «продавпродав…»
+    return all(_LABEL.fullmatch(word) for word in re.split(r"[/\s:]+", name) if word)
 
 
 def _without_details(name: str) -> str:
@@ -118,7 +123,7 @@ def to_invoice(raw: RawDoc) -> Invoice:
     for side in ("seller", "buyer"):  # в ТОРГ-12 за названием через запятую идут реквизиты
         name = _without_details(data[side]["name"] or "")
         # На скане модель берёт за название подпись соседней строки «ИНН/КПП продавца»
-        data[side]["name"] = "" if _LABEL.fullmatch(name) else name
+        data[side]["name"] = "" if _is_label(name) else name
     invoice = Invoice.model_validate(data)
     if invoice == Invoice():
         raise Unreadable("Документ не удалось разобрать. Пришлите более чёткое фото или PDF.")
@@ -336,7 +341,7 @@ class DemoReader:
 
 
 def make_reader(settings: Settings, on_usage: Callable[[int, int], None] | None = None) -> Reader:
-    """Своя модель или очередь Gemini, Groq, Z.ai, иначе Claude, без ключей — демо."""
+    """Своя модель или очередь Groq, Gemini, Z.ai, иначе Claude, без ключей — демо."""
     if settings.demo:
         return DemoReader()
     from faktura.chat import ChatReader, make_steps

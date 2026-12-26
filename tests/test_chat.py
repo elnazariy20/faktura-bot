@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -174,8 +175,8 @@ def test_queue_order_and_models_without_sight(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     gemini = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"]
     text, photo = models(ZAI_API_KEY="z", GROQ_API_KEY="q", GEMINI_API_KEY="g")
-    assert text == [*gemini, "openai/gpt-oss-120b", "glm-4.7-flash", "glm-4.5-flash"]
-    assert photo == [*gemini, "qwen/qwen3.8-27b", "glm-4.6v-flash"]
+    assert text == ["openai/gpt-oss-120b", *gemini, "glm-4.7-flash", "glm-4.5-flash"]
+    assert photo == ["qwen/qwen3.8-27b", *gemini, "glm-4.6v-flash"]
     assert models(GROQ_API_KEY="q") == (["openai/gpt-oss-120b"], ["qwen/qwen3.8-27b"])
     settings = Settings(_env_file=None, ZAI_API_KEY="z", ANTHROPIC_API_KEY="k2")
     assert isinstance(make_reader(settings), ChatReader) and not settings.demo
@@ -239,10 +240,11 @@ async def test_models_that_misread_do_not_hide_the_daily_limit(api):
 
 
 @pytest.mark.parametrize("behaviour", ["hang", "nonsense", "busy"])
-async def test_photo_never_takes_more_than_a_minute(api, monkeypatch, behaviour):
+@pytest.mark.parametrize("groq_first", [True, False])
+async def test_photo_never_takes_more_than_a_minute(api, monkeypatch, behaviour, groq_first):
     clock = [0.0]
     monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
-    reader, _ = await api(steps=([], [*GEMINIS, ("zai", "z1")]))
+    reader, _ = await api(steps=([], REAL if groq_first else FULL))
 
     async def post(step, body, timeout):
         assert timeout >= chat.MIN_TIME
@@ -310,6 +312,48 @@ async def timeline(api, monkeypatch, steps, content, answers, start=0.0):
 
 
 HANG, FULL = [(999, None)], [*GEMINIS, ("zai", "z1")]
+REAL = [("groq", "q1"), *GEMINIS[:3], ("zai", "z1")]  # порядок из make_steps
+
+
+@pytest.mark.parametrize("content, moved", [([], 15), ("x" * 50, 30)])
+async def test_silent_groq_gives_way_to_gemini(api, monkeypatch, content, moved):
+    answers = {"q1": HANG, "g1": [(12, ok())]}
+    log = await timeline(api, monkeypatch, REAL, content, answers)
+    assert log == [(0, "q1"), (moved, "g1")]
+
+
+async def test_silent_groq_is_left_alone_for_the_next_photo(api, monkeypatch):
+    """Часы дробные: предел бывает на волосок меньше 15 с, и это всё равно поломка."""
+    clock, log = [0.0], []
+    reader, _ = await api(steps=([], REAL))
+
+    async def post(step, body, timeout):
+        log.append(step.model)
+        if step.provider == "groq":
+            clock[0] += timeout
+            raise asyncio.TimeoutError
+        return (*ok(), 0.0)
+
+    def build(*_):
+        clock[0] += 0.1
+        return []
+
+    def tick():
+        clock[0] += 1e-6
+        return clock[0]
+
+    monkeypatch.setattr(chat.time, "monotonic", tick)
+    monkeypatch.setattr(reader, "_post", post)
+    monkeypatch.setattr(chat, "build_content", build)
+    for _ in range(2):
+        await reader.extract(b"", "")
+    assert log == ["q1", "g1", "g1"]
+
+
+async def test_silent_groq_and_gemini_leave_time_for_zai(api, monkeypatch):
+    answers = {"q1": HANG, "g1": HANG, "g2": HANG, "z1": [(8, ok())]}
+    log = await timeline(api, monkeypatch, REAL, [], answers)
+    assert log == [(0, "q1"), (15, "g1"), (35, "g2"), (50, "z1")]
 
 
 async def test_twenty_seconds_cover_both_tries(api, monkeypatch):
@@ -544,7 +588,7 @@ async def test_last_provider_is_not_hurried(api, monkeypatch):
 
     monkeypatch.setattr(reader, "_post", post)
     await reader.extract(PDF, "")
-    assert limits == [120, 120]
+    assert limits == [30, 120]
 
 
 def test_stamp_does_not_mix_with_rows():
@@ -910,6 +954,8 @@ def test_missing_rows_of_the_form_are_noticed():
     assert chat._lines_lost(one, text)
     assert not chat._lines_lost(one.model_copy(update={"lines": one.lines * 2}), text)
     assert not chat._lines_lost(one, text.splitlines()[0])
+    copies = "\n".join([text.splitlines()[0]] * 2)
+    assert not chat._lines_lost(one, copies)  # два экземпляра одного документа
 
 
 @pytest.mark.parametrize(("name", "kept"), [
@@ -918,3 +964,10 @@ def test_missing_rows_of_the_form_are_noticed():
 def test_label_is_not_a_company_name(name, kept):
     raw = RawDoc.model_validate(RAW | {"seller": {"name": name, "inn": None}})
     assert to_invoice(raw).seller.name == kept
+
+
+def test_long_label_like_name_does_not_hang():
+    raw = RawDoc.model_validate(RAW | {"seller": {"name": "продав" * 5000 + "!", "inn": None}})
+    started = time.monotonic()
+    to_invoice(raw)
+    assert time.monotonic() - started < 2

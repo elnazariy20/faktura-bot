@@ -30,8 +30,8 @@ cp .env.example .env                      # set FB_BOT_TOKEN from @BotFather
 
 Without a model key the bot runs in demo mode: `/demo` walks through 12 fictional samples with pre-recorded answers, and each card is labelled "ДЕМО". With a key it reads any invoice:
 
-- `GEMINI_API_KEY`: `gemini-3.8-flash`, `gemini-3.6-flash` and `gemini-4-hydrogen` read PDFs and photos.
 - `GROQ_API_KEY`: `gpt-oss-120b` reads PDFs that contain text; `qwen3.8-27b` reads photos and scans (up to 3 pages), because `gpt-oss-120b` cannot see images.
+- `GEMINI_API_KEY`: `gemini-3.8-flash`, `gemini-3.6-flash` and `gemini-4-hydrogen` read PDFs and photos.
 - `ZAI_API_KEY`: `glm-4.7-flash` and `glm-4.5-flash` read PDFs that contain text; `glm-4.6v-flash` reads photos and scans.
 - Several keys form a queue in this order: when one model hits its limit or is down, the next one reads the document.
 - `ANTHROPIC_API_KEY`: Claude reads everything. Used when there are no other keys.
@@ -48,7 +48,7 @@ On the 12 fictional samples in `samples/`, 599 of 601 fields were read correctly
 - Documents are sent to the model provider (Google, Groq, Z.ai or Anthropic). On the free Gemini tier Google uses submitted data to improve its models. Agree this with the client before using real ones.
 - Table rows cannot be added or removed in the chat. A separate discount column triggers a line warning to review by hand.
 - Files up to 20 MB, PDFs up to 10 pages. Unconfirmed cards live in memory and are lost on restart.
-- Free models get overloaded. Gemini can stay silent for minutes at peak times, so after 30 seconds (40 for photos) Groq reads the document instead. A photo takes a minute at most; if no model has answered by then, the bot asks to resend it in 5 minutes and does not count the attempt. Z.ai is the last resort: slower and more error-prone, especially on photos. The arithmetic checks catch wrong sums; compare names and numbers with the document.
+- Free models get overloaded. Groq reads first; if it stays silent for 30 seconds (15 for photos), the document goes to Gemini. Gemini can hang for minutes at peak times, so it is limited too: 30 seconds (40 for photos), then Z.ai. A photo takes a minute at most; if no model has answered by then, the bot asks to resend it in 5 minutes and does not count the attempt. Z.ai is the last resort: slower and more error-prone, especially on photos. The arithmetic checks catch wrong sums; compare names and numbers with the document.
 - Photos are less reliable than PDFs: small digits can be misread in a way that still adds up, so every photo card asks the user to compare it with the paper. Sideways and upside-down photos are turned upright before reading; if the bot cannot tell which way is up, it asks for a straight photo (blurry or handwritten ones may be refused). For scanned PDFs this applies to the Gemini, Groq and Z.ai readers.
 - The Docker image is built in CI but the bot itself runs as a systemd service. The unit is in [deploy/](deploy/faktura-bot.service); it also needs the packages `tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng`, which are used to find which way is up. Without them sideways photos are refused and upside-down ones go unnoticed.
 

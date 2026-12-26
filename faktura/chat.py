@@ -1,4 +1,4 @@
-"""Чтение через Gemini, Groq, Z.ai или свою модель: формат запроса один (OpenAI chat completions).
+"""Чтение через Groq, Gemini, Z.ai или свою модель: формат запроса один (OpenAI chat completions).
 
 Модели стоят в очереди. Лимит первой исчерпан или она не отвечает — документ читает следующая.
 Очередей две: PDF с текстом читает любая модель, фото и сканы — только модели со зрением.
@@ -43,13 +43,13 @@ MAX_WAIT = 75  # всего на документ: минутный лимит �
 MAX_TIME = 240  # на весь PDF с текстом, на фото — photo_time: человек ждёт
 MIN_TIME = 3  # за меньшее время модель не ответит, спрашивать незачем
 REQUEST_TIME = 120  # один запрос
-# Бесплатный Gemini в час пик молчит минутами. Пока за ним в очереди есть другой сервис,
-# одна модель получает 20 с, а все модели Gemini вместе — 30 с. На фото 40 с: удачные ответы
-# приходят за 10–20 с, и двум моделям должно хватить. Оставшиеся 20 с — Groq (2 с) и Z.ai.
-HURRY = {"gemini": (20, 30)}
-HURRY_PHOTO = {"gemini": (20, 40)}
-RESERVE = 10  # столько Gemini всегда оставляет следующим
-FAIR_TIME = 15  # не ответила за меньшее время — это ещё не поломка
+# Пока в очереди есть другой свободный сервис, время ограничено: (одна модель, все модели сервиса).
+# Groq обычно отвечает за 2–5 с; если завис, документ уходит к Gemini. Бесплатный Gemini в час пик
+# молчит минутами, а удачные ответы на фото приходят за 10–20 с: двум моделям должно хватить.
+HURRY = {"groq": (30, 30), "gemini": (20, 30)}
+HURRY_PHOTO = {"groq": (15, 15), "gemini": (20, 40)}
+RESERVE = 10  # столько Groq и Gemini всегда оставляют следующим
+FAIR_TIME = 14  # не ответила за меньшее время — это ещё не поломка
 DAILY_PAUSE = 900  # модель без суточного лимита не трогаем, потом проверяем снова
 BROKEN_PAUSE = 300  # нет связи, неверный ключ, модель убрали
 ZAI_BUSY = "1305"  # модель перегружена у всех, а не наш лимит
@@ -417,7 +417,9 @@ def _lines_lost(raw: RawDoc, content: str | list[dict[str, Any]]) -> bool:
         columns = _columns(content) if isinstance(content, str) else None
         if columns is None:
             return False
-        return len(raw.lines) < len(_item_cells(str(content).splitlines(), columns["total"]))
+        items = _item_cells(str(content).splitlines(), columns["total"])
+        # Второй экземпляр или накладная с УПД в одном файле — те же товары с теми же номерами
+        return len(raw.lines) < len({cells["1"] for cells in items})
     if isinstance(content, list):
         return bool(parse_decimal(raw.total_gross))
     # В тексте видно, есть ли что читать: номер строки, за ним название.
@@ -695,7 +697,7 @@ class ChatReader:
 
 
 def make_steps(settings: Settings) -> tuple[list[Step], list[Step]]:
-    """Очереди для текста и для фото: Gemini, Groq, Z.ai. Без ключа сервис пропускается.
+    """Очереди для текста и для фото: Groq, Gemini, Z.ai. Без ключа сервис пропускается.
 
     Со своей моделью внешних сервисов в очереди нет, даже если их ключи остались в .env.
     """
@@ -705,13 +707,13 @@ def make_steps(settings: Settings) -> tuple[list[Step], list[Step]]:
         return [own], [own]
     text: list[Step] = []
     photo: list[Step] = []
+    if key := settings.groq_api_key.get_secret_value():
+        text.append(Step("groq", settings.groq_model, key))
+        photo.append(Step("groq", settings.groq_vision_model, key))
     if key := settings.gemini_api_key.get_secret_value():
         both = [Step("gemini", model, key) for model in settings.gemini_models]
         text += both
         photo += both
-    if key := settings.groq_api_key.get_secret_value():
-        text.append(Step("groq", settings.groq_model, key))
-        photo.append(Step("groq", settings.groq_vision_model, key))
     if key := settings.zai_api_key.get_secret_value():
         text += [Step("zai", model, key) for model in settings.zai_models]
         photo.append(Step("zai", settings.zai_vision_model, key))
