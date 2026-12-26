@@ -971,3 +971,40 @@ def test_long_label_like_name_does_not_hang():
     started = time.monotonic()
     to_invoice(raw)
     assert time.monotonic() - started < 2
+
+
+def test_empty_form_is_not_a_document():
+    """В пустом бланке напечатано «руб.», и бот показывал карточку из одних «не указано»."""
+    nothing = dict.fromkeys(("name", "inn"))
+    raw = RawDoc.model_validate(
+        dict.fromkeys(RAW) | {"is_invoice": True, "seller": nothing, "buyer": nothing, "lines": []}
+    )
+    with pytest.raises(Unreadable):
+        to_invoice(bind_printed(raw, "Счет-фактура № | от\nСумма, руб. коп."))
+
+
+BLURRED = RAW | {
+    "seller": {"name": "А", "inn": "7727029996"}, "buyer": {"name": "Б", "inn": "7727029997"},
+    "lines": [RAW["lines"][0] | {"qty": "2", "price": "87990", "total": "1019856"}],
+    "total_gross": "1219856",
+}  # fmt: skip
+
+
+async def test_photo_read_at_random_goes_to_the_next_model(api):
+    queue = [("groq", "g1"), ("zai", "z1")]
+    reader, got = await api(ok(BLURRED), ok(), steps=(queue, queue))
+    assert str((await reader.extract(PHOTO, "")).total_gross) == "5.50" and len(got) == 2
+
+
+async def test_photo_read_at_random_is_not_shown(api):
+    reader, _ = await api(ok(BLURRED))
+    with pytest.raises(Unreadable, match="без сжатия"):
+        await reader.extract(PHOTO, "")
+
+
+@pytest.mark.parametrize("change", [
+    {"buyer": PARTY}, {"lines": RAW["lines"], "total_gross": "5.50"},
+])  # fmt: skip
+async def test_one_kind_of_mistake_on_a_photo_is_shown_with_a_warning(api, change):
+    reader, _ = await api(ok(BLURRED | change))
+    assert (await reader.extract(PHOTO, "")).number == "7"

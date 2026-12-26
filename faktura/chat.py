@@ -27,10 +27,15 @@ from faktura.extract import MIN_TEXT, PDF_LOCK, SYSTEM_PROMPT, RawDoc, prepare, 
 from faktura.models import Invoice, LimitReached, ServiceDown, Unreadable, parse_decimal
 from faktura.orient import upright
 from faktura.pdf_text import document_lines
+from faktura.validate import validate
 
 log = logging.getLogger(__name__)
 
 NO_NUMBERS = "Не удалось прочитать суммы. Пришлите более чёткое фото или PDF от поставщика."
+BLURRED = (
+    "Мелкий текст на фото не читается: ИНН и суммы не сходятся. "
+    "Пришлите PDF от поставщика или это же фото файлом, без сжатия."
+)
 URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -475,6 +480,18 @@ def _parse(text: str) -> RawDoc:
     return raw
 
 
+def _misread(raw: RawDoc) -> bool:
+    """Фото прочитано наугад: неверны оба ИНН и не сходятся суммы. Такое показывать нельзя."""
+    if not raw.is_invoice:
+        return False
+    try:
+        codes = [issue.code for issue in validate(to_invoice(raw))]
+    except Unreadable:
+        return False
+    sums = {"LINE_MISMATCH", "VAT_MISMATCH", "TOTAL_MISMATCH"}
+    return codes.count("BAD_INN") > 1 and not sums.isdisjoint(codes)
+
+
 class _Broken(Exception):
     """Своя модель не отвечает. Ждать нечего: другой нет, а пауза задержала бы следующих."""
 
@@ -558,6 +575,11 @@ class ChatReader:
                 except _Broken:
                     raw = None
                 spent[step.provider] = spent.get(step.provider, 0.0) + time.monotonic() - asked
+                if raw is not None and photo and _misread(raw):
+                    log.warning("%s: фото прочитано с ошибками", step.model)
+                    unreadable = unreadable or Unreadable(BLURRED)
+                    failed.add(step)
+                    continue
                 if raw is not None and _lines_lost(raw, content):
                     log.warning("%s: в ответе не все строки товаров", step.model)
                     if spare is None or len(raw.lines) > len(spare.lines):
