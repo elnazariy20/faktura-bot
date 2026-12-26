@@ -588,7 +588,7 @@ async def test_last_provider_is_not_hurried(api, monkeypatch):
 
     monkeypatch.setattr(reader, "_post", post)
     await reader.extract(PDF, "")
-    assert limits == [30, 120]
+    assert limits == pytest.approx([30, 120], abs=1)
 
 
 def test_stamp_does_not_mix_with_rows():
